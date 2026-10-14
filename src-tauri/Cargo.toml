@@ -1,11 +1,15 @@
 [package]
 name = "scribe"
-version = "0.5.0"
+version = "0.5.1"
 description = "Voice-to-text transcription app"
 authors = ["Payton Dennis"]
 license = "MIT"
 repository = "https://github.com/paytondennis/scribe"
 edition = "2021"
+
+[workspace]
+members = ["vendor/transcribe-rs"]
+resolver = "2"
 
 [build-dependencies]
 tauri-build = { version = "1.5", features = [] }
@@ -39,3 +43,8 @@ codegen-units = 1
 lto = true
 opt-level = "s"
 strip = true
+
+# 0.3.11 ignores Parakeet TDT duration logits, causing repeated syllables.
+# Keep the model/preprocessor/runtime stable while correcting its greedy decoder.
+[patch.crates-io]
+transcribe-rs = { path = "vendor/transcribe-rs" }

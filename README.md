@@ -37,6 +37,12 @@ cp -r src-tauri/target/release/bundle/macos/Scribe.app /Applications/
 
 Requires: Node.js 18+, Rust, Xcode CLI tools
 
+Local transcription uses a patched copy of `transcribe-rs` 0.3.11 in
+`src-tauri/vendor/transcribe-rs` to fix repeated syllables caused by ignored
+Parakeet TDT duration predictions. Run `cargo test --workspace --lib --bins`
+from `src-tauri` to check both the app and decoder. Patch provenance and removal
+criteria are in the vendored library's README.
+
 ## First Run
 
 1. Click the Scribe icon in your menubar (or run in dev mode)

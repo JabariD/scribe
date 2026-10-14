@@ -526,6 +526,41 @@ mod tests {
         PathBuf::from(std::env::var("SCRIBE_BENCH_MODEL_DIR").expect("SCRIBE_BENCH_MODEL_DIR"))
     }
 
+    /// Uses the reported 33 s recording locally, without committing private audio:
+    /// SCRIBE_BENCH_MODEL_DIR=... SCRIBE_REPETITION_WAV=... cargo test regression_parakeet -- --ignored
+    #[test]
+    #[ignore = "requires the downloaded model and the reported repetition recording"]
+    fn regression_parakeet_repeated_syllables_in_file_and_live_transcription() {
+        let engine = LocalEngine::new(bench_model_dir());
+        let wav =
+            PathBuf::from(std::env::var("SCRIBE_REPETITION_WAV").expect("SCRIBE_REPETITION_WAV"));
+        let file_text = engine.transcribe_file(&wav).unwrap();
+        let samples = audio::read_wav_mono_16k(&wav).unwrap();
+
+        let recording = Arc::new(RecordingState::default());
+        *recording.sample_rate.lock() = SAMPLE_RATE;
+        recording.start();
+        engine.start_session(Arc::clone(&recording));
+        // Feed at 5x speed so the worker can process a completed chunk before stop.
+        for block in samples.chunks(SAMPLE_RATE as usize / 10) {
+            recording.push_samples(block);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        recording.stop();
+        let live_text = engine.finish_session().unwrap();
+
+        for (path, text) in [("file", file_text), ("live", live_text)] {
+            assert!(
+                text.contains("why would the deadline be 10 seconds"),
+                "{path}: {text}"
+            );
+            assert!(
+                !text.contains("wh wh"),
+                "invented repeated syllables in {path}: {text}"
+            );
+        }
+    }
+
     /// Feeds a WAV through a live session at 5x speed and reports the wait after "stop":
     /// SCRIBE_BENCH_MODEL_DIR=... SCRIBE_BENCH_WAV=... cargo test --release live_session -- --ignored --nocapture
     #[test]
