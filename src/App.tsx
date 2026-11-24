@@ -3,7 +3,7 @@ import { invoke } from '@tauri-apps/api/tauri'
 import { writeText } from '@tauri-apps/api/clipboard'
 import { sendNotification } from '@tauri-apps/api/notification'
 import { listen } from '@tauri-apps/api/event'
-import { appWindow, LogicalPosition, LogicalSize } from '@tauri-apps/api/window'
+import { appWindow, LogicalSize } from '@tauri-apps/api/window'
 
 type Status = 'idle' | 'recording' | 'paused' | 'processing' | 'success' | 'error'
 type ViewMode = 'settings' | 'overlay'
@@ -11,10 +11,13 @@ type ViewMode = 'settings' | 'overlay'
 type OverlayState = 'starting' | Exclude<Status, 'idle'>
 type SettingsTab = 'record' | 'settings' | 'history' | 'log'
 type AppLogLevel = 'info' | 'success' | 'error'
-type TranscriptionProvider = 'openai' | 'local'
+type TranscriptionProvider = 'openai' | 'openrouter' | 'local'
+type OpenrouterModel = { id: string; name: string }
 
 type Settings = {
   api_key: string
+  openrouter_api_key: string
+  openrouter_model: string
   show_recording_overlay: boolean
   realtime_transcription_enabled: boolean
   prompt: string
@@ -63,7 +66,7 @@ type RecordingPruneResult = {
 }
 
 const DEFAULT_POST_PROCESS_PROMPT = `Clean up this voice transcript. Remove filler words like um, uh, ah, and you know. Fix punctuation, capitalization, spelling, and grammar. Preserve the speaker's meaning, wording, tone, and formatting as much as possible. Return only the cleaned transcript.`
-const SETTINGS_WINDOW_SIZE = { width: 400, height: 620 }
+const SETTINGS_WINDOW_SIZE = { width: 520, height: 700 }
 const SETTINGS_TABS: { id: SettingsTab; label: string }[] = [
   { id: 'record', label: 'Record' },
   { id: 'settings', label: 'Settings' },
@@ -223,6 +226,13 @@ function App() {
   const [audioLevel, setAudioLevel] = useState<number>(0)
   const [overlayLeaving, setOverlayLeaving] = useState(false)
   const [apiKey, setApiKey] = useState<string>('')
+  const [openrouterApiKey, setOpenrouterApiKey] = useState('')
+  const [openrouterModel, setOpenrouterModel] = useState('')
+  const [openrouterModels, setOpenrouterModels] = useState<OpenrouterModel[]>([])
+  const [modelsLoading, setModelsLoading] = useState(false)
+  const [modelsError, setModelsError] = useState('')
+  const [modelsUpdatedAt, setModelsUpdatedAt] = useState<string | null>(null)
+  const modelsRequestRef = useRef(false)
   const [showRecordingOverlay, setShowRecordingOverlay] = useState<boolean>(true)
   const [realtimeTranscriptionEnabled, setRealtimeTranscriptionEnabled] = useState<boolean>(false)
   const [prompt, setPrompt] = useState<string>('')
@@ -232,6 +242,7 @@ function App() {
   const [transcriptHistory, setTranscriptHistory] = useState<TranscriptHistoryEntry[]>([])
   const [appLogs, setAppLogs] = useState<AppLogEntry[]>([])
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('record')
+  const [settingsOpenCount, setSettingsOpenCount] = useState(0)
   const [transcriptionProvider, setTranscriptionProvider] = useState<TranscriptionProvider>('openai')
   const [localModelStatus, setLocalModelStatus] = useState<LocalModelStatus | null>(null)
   const [downloadProgress, setDownloadProgress] = useState<DownloadProgress | null>(null)
@@ -403,15 +414,10 @@ function App() {
     changeViewMode('overlay')
     setOverlayLeaving(false)
 
-    const screenWidth = window.screen.availWidth || window.screen.width || OVERLAY_WINDOW_SIZE.width
-    const screenTop = (window.screen as Screen & { availTop?: number }).availTop ?? 0
-    const x = Math.max(0, Math.round((screenWidth - OVERLAY_WINDOW_SIZE.width) / 2))
-    const y = Math.max(12, screenTop + 12)
-
     if (!overlayVisibleRef.current) {
+      await appWindow.setSize(new LogicalSize(OVERLAY_WINDOW_SIZE.width, OVERLAY_WINDOW_SIZE.height))
+      await invoke('position_recording_overlay', OVERLAY_WINDOW_SIZE)
       await Promise.all([
-        appWindow.setSize(new LogicalSize(OVERLAY_WINDOW_SIZE.width, OVERLAY_WINDOW_SIZE.height)),
-        appWindow.setPosition(new LogicalPosition(x, y)),
         appWindow.setAlwaysOnTop(true),
         invoke('set_window_shadow', { enabled: false }),
       ])
@@ -437,6 +443,7 @@ function App() {
     await appWindow.center()
     await appWindow.show()
     await appWindow.setFocus()
+    setSettingsOpenCount((count) => count + 1)
   }, [changeViewMode, clearHideTimer])
 
   const returnToIdleAndHide = useCallback(async () => {
@@ -518,6 +525,8 @@ function App() {
 
     invoke<Settings>('get_settings').then((settings) => {
       setApiKey(settings.api_key)
+      setOpenrouterApiKey(settings.openrouter_api_key)
+      setOpenrouterModel(settings.openrouter_model)
       setShowRecordingOverlay(settings.show_recording_overlay)
       setRealtimeTranscriptionEnabled(settings.realtime_transcription_enabled)
       setPrompt(settings.prompt)
@@ -530,6 +539,31 @@ function App() {
       .then(setLocalModelStatus)
       .catch((loadError) => reportLoadError('local model status', loadError))
   }, [addLog, pruneStoredRecordings, saveTranscriptHistory])
+
+  const refreshOpenrouterModels = useCallback(async () => {
+    if (modelsRequestRef.current) return
+    modelsRequestRef.current = true
+    setModelsLoading(true)
+    setModelsError('')
+    try {
+      const models = await invoke<OpenrouterModel[]>('get_openrouter_models')
+      setOpenrouterModels(models)
+      setModelsUpdatedAt(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))
+      if (models.length === 0) setModelsError('OpenRouter returned no speech-to-text models. Try refreshing later.')
+    } catch (loadError) {
+      setModelsError(String(loadError))
+    } finally {
+      modelsRequestRef.current = false
+      setModelsLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (viewMode !== 'settings' || settingsTab !== 'settings' || transcriptionProvider !== 'openrouter') return
+    refreshOpenrouterModels()
+    const timer = window.setInterval(refreshOpenrouterModels, 5 * 60 * 1000)
+    return () => window.clearInterval(timer)
+  }, [refreshOpenrouterModels, settingsOpenCount, settingsTab, transcriptionProvider, viewMode])
 
   useEffect(() => {
     const unlisten = listen<DownloadProgress>('local-model-download-progress', (event) => {
@@ -554,6 +588,16 @@ function App() {
     scheduleSettingSave('api-key', 'API key', 'set_api_key', { apiKey: key })
   }
 
+  const handleOpenrouterApiKeyChange = (key: string) => {
+    setOpenrouterApiKey(key)
+    scheduleSettingSave('openrouter-api-key', 'OpenRouter API key', 'set_openrouter_api_key', { apiKey: key })
+  }
+
+  const handleOpenrouterModelChange = async (model: string) => {
+    setOpenrouterModel(model)
+    await persistSetting('OpenRouter model', 'set_openrouter_model', { model })
+  }
+
   const handleShowRecordingOverlayChange = async (enabled: boolean) => {
     setShowRecordingOverlay(enabled)
     await persistSetting('recording HUD preference', 'set_show_recording_overlay', { showRecordingOverlay: enabled })
@@ -567,7 +611,7 @@ function App() {
 
   const handleTranscriptionProviderChange = async (provider: TranscriptionProvider) => {
     setTranscriptionProvider(provider)
-    addLog(provider === 'local' ? 'Using local transcription' : 'Using OpenAI transcription')
+    addLog(`Using ${provider === 'local' ? 'local' : provider === 'openrouter' ? 'OpenRouter' : 'OpenAI'} transcription`)
     await persistSetting('transcription provider', 'set_transcription_provider', { transcriptionProvider: provider })
   }
 
@@ -611,6 +655,8 @@ function App() {
 
     const setupError = transcriptionProvider === 'local'
       ? (localModelStatus?.installed ? null : 'Download the local model in Settings first')
+      : transcriptionProvider === 'openrouter'
+        ? (!openrouterApiKey.trim() ? 'Please enter your OpenRouter API key first' : !openrouterModel ? 'Choose an OpenRouter speech-to-text model in Settings first' : null)
       : (apiKey ? null : 'Please enter your OpenAI API key first')
     if (setupError) {
       setError(setupError)
@@ -647,7 +693,7 @@ function App() {
         } catch (localError) {
           addLog(`Local transcription will run after stopping: ${localError}`, 'error')
         }
-      } else if (!realtimeTranscriptionEnabled) {
+      } else if (transcriptionProvider === 'openai' && !realtimeTranscriptionEnabled) {
         invoke('prewarm_openai_connection').catch(() => {})
       }
       if (transcriptionProvider === 'openai' && realtimeTranscriptionEnabled) {
@@ -694,11 +740,15 @@ function App() {
     } finally {
       transitionInProgressRef.current = false
     }
-  }, [addLog, apiKey, clearHideTimer, clearLevelPolling, hideWindow, localModelStatus, prompt, realtimeTranscriptionEnabled, resetWaveform, showOverlayWindow, showRecordingOverlay, showSettingsWindow, startAudioPolling, status, transcriptionProvider])
+  }, [addLog, apiKey, openrouterApiKey, openrouterModel, clearHideTimer, clearLevelPolling, hideWindow, localModelStatus, prompt, realtimeTranscriptionEnabled, resetWaveform, showOverlayWindow, showRecordingOverlay, showSettingsWindow, startAudioPolling, status, transcriptionProvider])
 
   // Returns the raw transcript and the model that produced it, preferring work already done
   // during recording and falling back to the saved WAV.
   const transcribeRecording = useCallback(async (audioPath: string): Promise<{ transcript: string, model: string }> => {
+    if (transcriptionProvider === 'openrouter') {
+      const transcript = await invoke<string>('transcribe_openrouter', { audioPath, apiKey: openrouterApiKey, model: openrouterModel })
+      return { transcript, model: openrouterModel }
+    }
     if (localTranscriptionStartedRef.current || transcriptionProvider === 'local') {
       const startedDuringRecording = localTranscriptionStartedRef.current
       localTranscriptionStartedRef.current = false
@@ -725,7 +775,7 @@ function App() {
 
     const transcript = await invoke<string>('transcribe', { audioPath, apiKey, prompt: prompt || null })
     return { transcript, model: FILE_TRANSCRIPTION_MODEL }
-  }, [addLog, apiKey, prompt, transcriptionProvider])
+  }, [addLog, apiKey, openrouterApiKey, openrouterModel, prompt, transcriptionProvider])
 
   const stopRecording = useCallback(async () => {
     if (!isRecordingStatus(status) || transitionInProgressRef.current) return
@@ -751,7 +801,7 @@ function App() {
       const { transcript: rawTranscript, model: transcriptionModel } = await transcribeRecording(audioPath)
       const result = await invoke<TranscriptionResult>('finalize_transcript', {
         transcript: rawTranscript,
-        apiKey,
+        apiKey: openrouterApiKey,
         postProcessEnabled,
         postProcessPrompt: postProcessPrompt || null,
       })
@@ -808,7 +858,7 @@ function App() {
     } finally {
       transitionInProgressRef.current = false
     }
-  }, [addLog, addTranscriptToHistory, apiKey, clearHideTimer, clearLevelPolling, historyRetentionDays, postProcessEnabled, postProcessPrompt, pruneStoredRecordings, scheduleHide, showOverlayWindow, showRecordingOverlay, showSettingsWindow, status, transcribeRecording])
+  }, [addLog, addTranscriptToHistory, openrouterApiKey, clearHideTimer, clearLevelPolling, historyRetentionDays, postProcessEnabled, postProcessPrompt, pruneStoredRecordings, scheduleHide, showOverlayWindow, showRecordingOverlay, showSettingsWindow, status, transcribeRecording])
 
   const cancelRecording = useCallback(async () => {
     if (!isRecordingStatus(status) || transitionInProgressRef.current) return
@@ -1008,7 +1058,10 @@ function App() {
       <div className="settings-shell">
         <header className="titlebar" data-tauri-drag-region>
           <div className="titlebar-row">
-            <span className="app-name">Scribe</span>
+            <div>
+              <span className="app-name">Scribe</span>
+              <span className="app-subtitle">Voice to text</span>
+            </div>
             <span className={`status-chip ${status}`} aria-live="polite">
               <span className={`status-dot ${status}`} />
               {statusLabels[status]}
@@ -1103,6 +1156,7 @@ function App() {
 
           {settingsTab === 'settings' && (
             <div className="panel-stack">
+              <div className="panel-intro"><h1>Settings</h1><p>Choose where your voice becomes text.</p></div>
               <section className="panel-block" aria-labelledby="transcription-heading">
                 <h2 id="transcription-heading">Transcription</h2>
 
@@ -1111,9 +1165,11 @@ function App() {
                   id="transcription-provider"
                   className="field-input"
                   value={transcriptionProvider}
+                  disabled={isRecordingStatus(status) || status === 'processing'}
                   onChange={(event) => handleTranscriptionProviderChange(event.target.value as TranscriptionProvider)}
                 >
                   <option value="openai">OpenAI (cloud)</option>
+                  <option value="openrouter">OpenRouter (cloud)</option>
                   <option value="local">On this Mac (private, offline)</option>
                 </select>
 
@@ -1148,11 +1204,46 @@ function App() {
                       </button>
                     )}
                   </>
+                ) : transcriptionProvider === 'openrouter' ? (
+                  <>
+                    <p className="body-hint">Audio is sent to OpenRouter after you stop recording.</p>
+                    <label className="field-label" htmlFor="openrouter-api-key">OpenRouter API key</label>
+                    <input
+                      id="openrouter-api-key"
+                      type="password"
+                      className="field-input mono"
+                      placeholder="sk-or-…"
+                      value={openrouterApiKey}
+                      onChange={(event) => handleOpenrouterApiKeyChange(event.target.value)}
+                      autoComplete="off"
+                      spellCheck={false}
+                      disabled={isRecordingStatus(status) || status === 'processing'}
+                    />
+                    <p className="body-hint">Stored in macOS Keychain. Get a key at <a href="https://openrouter.ai/keys" target="_blank" rel="noreferrer">openrouter.ai</a>.</p>
+                    <div className="model-label-row">
+                      <label className="field-label" htmlFor="openrouter-model">Speech-to-text model</label>
+                      <button type="button" className="text-button" onClick={refreshOpenrouterModels} disabled={modelsLoading}>{modelsLoading ? 'Refreshing…' : 'Refresh list'}</button>
+                    </div>
+                    <select
+                      id="openrouter-model"
+                      className="field-input"
+                      value={openrouterModel}
+                      onChange={(event) => handleOpenrouterModelChange(event.target.value)}
+                      disabled={isRecordingStatus(status) || status === 'processing' || (modelsLoading && openrouterModels.length === 0)}
+                    >
+                      <option value="">{modelsLoading ? 'Loading speech-to-text models…' : 'Choose a model'}</option>
+                      {openrouterModel && !openrouterModels.some((model) => model.id === openrouterModel) && <option value={openrouterModel}>{openrouterModel} (saved selection)</option>}
+                      {openrouterModels.map((model) => <option key={model.id} value={model.id}>{model.name}</option>)}
+                    </select>
+                    <p className="body-hint" aria-live="polite">{modelsUpdatedAt ? `${openrouterModels.length} models · Updated ${modelsUpdatedAt} · Refreshes automatically` : 'The model list comes directly from OpenRouter.'}</p>
+                    {modelsError && <p className="field-error" role="alert">{modelsError} Your saved selection is kept.</p>}
+                    {modelsUpdatedAt && !modelsError && openrouterModel && !openrouterModels.some((model) => model.id === openrouterModel) && <p className="field-error">Your saved model is no longer listed. Choose an available model.</p>}
+                  </>
                 ) : (
                   <p className="body-hint">Recorded audio uses <code>{FILE_TRANSCRIPTION_MODEL}</code>. Live transcription uses <code>{LIVE_TRANSCRIPTION_MODEL}</code> when enabled.</p>
                 )}
 
-                <label className="field-label" htmlFor="api-key">OpenAI API key</label>
+                {transcriptionProvider === 'openai' && <><label className="field-label" htmlFor="api-key">OpenAI API key</label>
                 <input
                   id="api-key"
                   type="password"
@@ -1160,14 +1251,14 @@ function App() {
                   placeholder="sk-..."
                   value={apiKey}
                   onChange={(event) => handleApiKeyChange(event.target.value)}
+                  autoComplete="off"
+                  spellCheck={false}
                 />
-                {transcriptionProvider === 'local' && (
-                  <p className="body-hint">Optional with the local engine; only used for post-processing.</p>
-                )}
+                <p className="body-hint">Stored securely in macOS Keychain.</p></>}
               </section>
 
               <section className="panel-block" aria-labelledby="behavior-heading">
-                <h2 id="behavior-heading">Behavior</h2>
+                <h2 id="behavior-heading">Recording</h2>
                 <label className="checkbox-setting">
                   <input
                     type="checkbox"
@@ -1175,7 +1266,7 @@ function App() {
                     onChange={(event) => handleShowRecordingOverlayChange(event.target.checked)}
                   />
                   <span>
-                    <strong>Show recording HUD</strong>
+                    <strong>Show microphone overlay</strong>
                     <small>When off, dictation stays minimized unless Scribe needs your attention.</small>
                   </span>
                 </label>
@@ -1195,10 +1286,10 @@ function App() {
 
               <section className="panel-block" aria-labelledby="cleanup-heading">
                 <div className="panel-block-head">
-                  <h2 id="cleanup-heading">Post-processing</h2>
+                  <h2 id="cleanup-heading">Transcript cleanup</h2>
                   <span className={`status-text ${postProcessEnabled ? 'on' : ''}`}>{postProcessEnabled ? 'On' : 'Off'}</span>
                 </div>
-                <p className="body-hint">Optional cleanup pass with gpt-4o-mini before copying. Needs an OpenAI API key.</p>
+                <p className="body-hint">Optional cleanup pass with GPT-6 Luna on OpenRouter before copying. Needs an OpenRouter API key.</p>
 
                 <label className="checkbox-setting">
                   <input
@@ -1212,6 +1303,13 @@ function App() {
                   </span>
                 </label>
 
+                {postProcessEnabled && <>
+                {transcriptionProvider !== 'openrouter' && <>
+                  <label className="field-label" htmlFor="cleanup-api-key">OpenRouter API key for cleanup</label>
+                  <input id="cleanup-api-key" type="password" className="field-input mono" placeholder="sk-or-…" value={openrouterApiKey} onChange={(event) => handleOpenrouterApiKeyChange(event.target.value)} autoComplete="off" spellCheck={false} />
+                  <p className="body-hint">Cleanup sends the transcript text to OpenRouter. Stored in macOS Keychain.</p>
+                </>}
+                <details className="advanced-setting"><summary>Customize cleanup instructions</summary>
                 <label className="field-label" htmlFor="post-process-prompt">Cleanup prompt</label>
                 <textarea
                   id="post-process-prompt"
@@ -1226,9 +1324,11 @@ function App() {
                 >
                   Reset to default prompt
                 </button>
+                </details>
+                </>}
               </section>
 
-              <section className="panel-block" aria-labelledby="vocabulary-heading">
+              {transcriptionProvider === 'openai' && <section className="panel-block" aria-labelledby="vocabulary-heading">
                 <h2 id="vocabulary-heading">Vocabulary hints</h2>
                 <p className="body-hint">Terms the transcription model should recognize correctly.</p>
                 <textarea
@@ -1237,7 +1337,7 @@ function App() {
                   value={prompt}
                   onChange={(event) => handlePromptChange(event.target.value)}
                 />
-              </section>
+              </section>}
             </div>
           )}
 

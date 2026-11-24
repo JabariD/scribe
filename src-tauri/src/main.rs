@@ -31,6 +31,7 @@ struct Config {
     post_process_enabled: Option<bool>,
     post_process_prompt: Option<String>,
     transcription_provider: Option<TranscriptionProvider>,
+    openrouter_model: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
@@ -38,6 +39,7 @@ struct Config {
 enum TranscriptionProvider {
     #[default]
     Openai,
+    Openrouter,
     Local,
 }
 
@@ -45,6 +47,8 @@ enum TranscriptionProvider {
 #[derive(Serialize)]
 struct Settings {
     api_key: String,
+    openrouter_api_key: String,
+    openrouter_model: String,
     show_recording_overlay: bool,
     realtime_transcription_enabled: bool,
     prompt: String,
@@ -79,7 +83,12 @@ struct LiveTranscriptionState {
 
 const KEYCHAIN_SERVICE: &str = "com.scribe.app";
 const KEYCHAIN_ACCOUNT_OPENAI_API_KEY: &str = "openai-api-key";
-const POST_PROCESS_MODEL: &str = "gpt-4o-mini";
+const KEYCHAIN_ACCOUNT_OPENROUTER_API_KEY: &str = "openrouter-api-key";
+// Cleanup runs on OpenRouter so it needs one key whatever the transcription provider.
+// GPT-6 Luna is a reasoning model, so no `temperature`. Effort "none" measured ~1.6 s per
+// cleanup vs ~3.5 s at "low" with the same output (Nov 2026); this rewrite needs no reasoning.
+const POST_PROCESS_MODEL: &str = "openai/gpt-6-luna";
+const POST_PROCESS_REASONING_EFFORT: &str = "none";
 const TRANSCRIPTION_LANGUAGE: &str = "en";
 const DEFAULT_POST_PROCESS_PROMPT: &str = "Clean up this voice transcript. Remove filler words like um, uh, ah, and you know. Fix punctuation, capitalization, spelling, and grammar. Preserve the speaker's meaning, wording, tone, and formatting as much as possible. Return only the cleaned transcript.";
 // Keep mono 16 kHz PCM16 WAV uploads below the Transcriptions API's 25 MB limit.
@@ -229,31 +238,33 @@ fn prune_recordings(retention_days: u32) -> Result<RecordingPruneResult, String>
 }
 
 fn get_api_key_from_keychain() -> Option<String> {
+    get_keychain_key(KEYCHAIN_ACCOUNT_OPENAI_API_KEY)
+}
+
+fn get_keychain_key(account: &str) -> Option<String> {
     let keychain = SecKeychain::default().ok()?;
     let (password, _) = keychain
-        .find_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT_OPENAI_API_KEY)
+        .find_generic_password(KEYCHAIN_SERVICE, account)
         .ok()?;
     String::from_utf8(password.as_ref().to_vec()).ok()
 }
 
 fn set_api_key_in_keychain(api_key: &str) -> Result<(), String> {
+    set_keychain_key(KEYCHAIN_ACCOUNT_OPENAI_API_KEY, api_key)
+}
+
+fn set_keychain_key(account: &str, api_key: &str) -> Result<(), String> {
     let keychain = SecKeychain::default().map_err(|e| e.to_string())?;
 
     if api_key.trim().is_empty() {
-        if let Ok((_, item)) =
-            keychain.find_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT_OPENAI_API_KEY)
-        {
+        if let Ok((_, item)) = keychain.find_generic_password(KEYCHAIN_SERVICE, account) {
             item.delete();
         }
         return Ok(());
     }
 
     keychain
-        .set_generic_password(
-            KEYCHAIN_SERVICE,
-            KEYCHAIN_ACCOUNT_OPENAI_API_KEY,
-            api_key.as_bytes(),
-        )
+        .set_generic_password(KEYCHAIN_SERVICE, account, api_key.as_bytes())
         .map_err(|e| e.to_string())
 }
 
@@ -327,6 +338,9 @@ fn get_settings() -> Result<Settings, String> {
     let config = load_config()?;
     Ok(Settings {
         api_key,
+        openrouter_api_key: get_keychain_key(KEYCHAIN_ACCOUNT_OPENROUTER_API_KEY)
+            .unwrap_or_default(),
+        openrouter_model: config.openrouter_model.unwrap_or_default(),
         show_recording_overlay: config.show_recording_overlay.unwrap_or(true),
         realtime_transcription_enabled: config.realtime_transcription_enabled.unwrap_or(false),
         prompt: config.prompt.unwrap_or_default(),
@@ -343,6 +357,121 @@ fn set_api_key(api_key: String) -> Result<(), String> {
     set_api_key_in_keychain(&api_key)?;
 
     update_config(|config| config.api_key = None)
+}
+
+#[tauri::command]
+fn set_openrouter_api_key(api_key: String) -> Result<(), String> {
+    set_keychain_key(KEYCHAIN_ACCOUNT_OPENROUTER_API_KEY, api_key.trim())
+}
+
+#[tauri::command]
+fn set_openrouter_model(model: String) -> Result<(), String> {
+    update_config(|config| config.openrouter_model = Some(model))
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct OpenrouterModel {
+    id: String,
+    name: String,
+    architecture: ModelArchitecture,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct ModelArchitecture {
+    input_modalities: Vec<String>,
+    output_modalities: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct OpenrouterCatalog {
+    data: Vec<OpenrouterModel>,
+}
+
+fn transcription_models(catalog: OpenrouterCatalog) -> Vec<OpenrouterModel> {
+    let mut models: Vec<_> = catalog
+        .data
+        .into_iter()
+        .filter(|model| {
+            !model.id.trim().is_empty()
+                && model
+                    .architecture
+                    .input_modalities
+                    .iter()
+                    .any(|m| m == "audio")
+                && model
+                    .architecture
+                    .output_modalities
+                    .iter()
+                    .any(|m| m == "transcription")
+        })
+        .collect();
+    models.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+    models.dedup_by(|a, b| a.id == b.id);
+    models
+}
+
+#[tauri::command]
+async fn get_openrouter_models() -> Result<Vec<OpenrouterModel>, String> {
+    let response = api_client()?
+        .get("https://openrouter.ai/api/v1/models?output_modalities=transcription")
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|e| format!("Could not refresh OpenRouter models: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "OpenRouter model catalog returned {}",
+            response.status()
+        ));
+    }
+    let catalog = response
+        .json::<OpenrouterCatalog>()
+        .await
+        .map_err(|e| format!("Invalid OpenRouter model catalog: {e}"))?;
+    Ok(transcription_models(catalog))
+}
+
+#[tauri::command]
+async fn transcribe_openrouter(
+    audio_path: String,
+    api_key: String,
+    model: String,
+) -> Result<String, String> {
+    use base64::Engine;
+    if api_key.trim().is_empty() || model.trim().is_empty() {
+        return Err(
+            "Choose an OpenRouter speech-to-text model and enter your API key in Settings".into(),
+        );
+    }
+    let audio = tokio::fs::read(audio_path)
+        .await
+        .map_err(|e| format!("Failed to read audio file: {e}"))?;
+    if audio.len() as u64 > MAX_TRANSCRIPTION_FILE_BYTES {
+        return Err("Recording exceeds the transcription upload limit".into());
+    }
+    let response = api_client()?
+        .post("https://openrouter.ai/api/v1/audio/transcriptions")
+        .bearer_auth(api_key.trim())
+        .timeout(API_REQUEST_TIMEOUT)
+        .json(&json!({
+            "model": model,
+            "input_audio": {"data": base64::engine::general_purpose::STANDARD.encode(audio), "format": "wav"},
+            "language": TRANSCRIPTION_LANGUAGE,
+            "response_format": "json"
+        }))
+        .send().await.map_err(|e| format!("OpenRouter transcription request failed: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "OpenRouter API error ({}): {}",
+            response.status(),
+            response.text().await.unwrap_or_default()
+        ));
+    }
+    let result = response
+        .json::<FileTranscriptionResponse>()
+        .await
+        .map_err(|e| format!("Invalid OpenRouter transcription response: {e}"))?;
+    Ok(result.text.trim().to_string())
 }
 
 #[tauri::command]
@@ -773,6 +902,23 @@ fn is_paused(state: tauri::State<'_, Arc<RecordingState>>) -> bool {
     state.is_paused()
 }
 
+fn post_process_request_body(system_prompt: &str, transcript: &str) -> serde_json::Value {
+    json!({
+        "model": POST_PROCESS_MODEL,
+        "reasoning": { "effort": POST_PROCESS_REASONING_EFFORT },
+        "messages": [
+            {
+                "role": "system",
+                "content": system_prompt
+            },
+            {
+                "role": "user",
+                "content": format!("Clean this transcript and return only the final text:\n\n{transcript}")
+            }
+        ]
+    })
+}
+
 async fn post_process_transcript(
     client: &reqwest::Client,
     api_key: &str,
@@ -784,23 +930,10 @@ async fn post_process_transcript(
         .unwrap_or_else(|| DEFAULT_POST_PROCESS_PROMPT.to_string());
 
     let response = client
-        .post("https://api.openai.com/v1/chat/completions")
-        .header("Authorization", format!("Bearer {api_key}"))
+        .post("https://openrouter.ai/api/v1/chat/completions")
+        .bearer_auth(api_key.trim())
         .timeout(API_REQUEST_TIMEOUT)
-        .json(&json!({
-            "model": POST_PROCESS_MODEL,
-            "temperature": 0,
-            "messages": [
-                {
-                    "role": "system",
-                    "content": system_prompt
-                },
-                {
-                    "role": "user",
-                    "content": format!("Clean this transcript and return only the final text:\n\n{transcript}")
-                }
-            ]
-        }))
+        .json(&post_process_request_body(&system_prompt, transcript))
         .send()
         .await
         .map_err(|e| format!("Post-process request failed: {e}"))?;
@@ -889,7 +1022,7 @@ async fn transcribe(
         .to_string())
 }
 
-/// Applies the optional OpenAI cleanup pass. Cleanup failures keep the raw transcript.
+/// Applies the optional OpenRouter cleanup pass; `api_key` is the OpenRouter key. Cleanup failures keep the raw transcript.
 #[tauri::command]
 async fn finalize_transcript(
     transcript: String,
@@ -908,7 +1041,7 @@ async fn finalize_transcript(
         return Ok(TranscriptionResult {
             transcript,
             post_process_applied: false,
-            post_process_error: Some("Post-processing needs an OpenAI API key".into()),
+            post_process_error: Some("Cleanup needs an OpenRouter API key".into()),
         });
     }
 
@@ -935,6 +1068,47 @@ fn set_window_shadow(window: tauri::Window, enabled: bool) -> Result<(), String>
     let ns_window = window.ns_window().map_err(|error| error.to_string())?;
     set_native_shadow(ns_window, enabled);
     Ok(())
+}
+
+fn overlay_position(
+    origin: tauri::PhysicalPosition<i32>,
+    screen: tauri::PhysicalSize<u32>,
+    size: tauri::LogicalSize<f64>,
+    scale: f64,
+) -> tauri::LogicalPosition<f64> {
+    // macOS uses points for global window positions. Convert the target monitor's
+    // geometry with its own scale, never the hidden window's potentially stale scale.
+    let origin = origin.to_logical::<f64>(scale);
+    let screen = screen.to_logical::<f64>(scale);
+    let x = origin.x + ((screen.width - size.width).max(0.0) / 2.0).round();
+    let y = origin.y + 40.0_f64.min((screen.height - size.height).max(0.0));
+    tauri::LogicalPosition::new(x, y)
+}
+
+#[tauri::command]
+fn position_recording_overlay(
+    window: tauri::Window,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return Err("Invalid overlay dimensions".into());
+    }
+    // The hidden window's current monitor can be stale on first launch. Always use the
+    // primary display and query its native geometry after the frontend has resized.
+    let monitor = window
+        .primary_monitor()
+        .map_err(|e| e.to_string())?
+        .ok_or("No primary display available")?;
+    let size = tauri::LogicalSize::new(width, height);
+    window
+        .set_position(overlay_position(
+            *monitor.position(),
+            *monitor.size(),
+            size,
+            monitor.scale_factor(),
+        ))
+        .map_err(|e| e.to_string())
 }
 
 // objc 0.2's macros reference a `cargo-clippy` cfg that current rustc flags as unknown.
@@ -1018,6 +1192,11 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_settings,
             set_api_key,
+            set_openrouter_api_key,
+            set_openrouter_model,
+            get_openrouter_models,
+            transcribe_openrouter,
+            position_recording_overlay,
             set_show_recording_overlay,
             set_realtime_transcription_enabled,
             set_prompt,
@@ -1096,6 +1275,67 @@ mod tests {
             local.transcription_provider,
             Some(TranscriptionProvider::Local)
         );
+    }
+
+    #[test]
+    fn openrouter_settings_round_trip_without_storing_credentials() {
+        let config: Config = serde_json::from_value(json!({
+            "transcription_provider": "openrouter",
+            "openrouter_model": "provider/speech-model"
+        }))
+        .unwrap();
+        let saved = serde_json::to_value(&config).unwrap();
+        assert_eq!(saved["transcription_provider"], "openrouter");
+        assert_eq!(saved["openrouter_model"], "provider/speech-model");
+        assert!(saved.get("openrouter_api_key").is_none());
+    }
+
+    #[test]
+    fn cleanup_request_targets_openrouter_luna_without_temperature() {
+        let body = post_process_request_body("Clean it.", "um hello");
+
+        assert_eq!(body["model"], "openai/gpt-6-luna");
+        assert_eq!(body["reasoning"]["effort"], "none");
+        // Reasoning models reject sampling parameters.
+        assert!(body.get("temperature").is_none());
+        assert_eq!(body["messages"][0]["content"], "Clean it.");
+        assert!(body["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .ends_with("um hello"));
+    }
+
+    #[test]
+    fn catalog_only_offers_audio_transcription_models() {
+        let catalog = serde_json::from_value(json!({"data": [
+            {"id": "z/stt", "name": "Z speech", "architecture": {"input_modalities": ["audio"], "output_modalities": ["transcription"]}},
+            {"id": "a/stt", "name": "A speech", "architecture": {"input_modalities": ["audio"], "output_modalities": ["transcription"]}},
+            {"id": "chat", "name": "Audio chat", "architecture": {"input_modalities": ["audio"], "output_modalities": ["text"]}},
+            {"id": "tts", "name": "Speech output", "architecture": {"input_modalities": ["text"], "output_modalities": ["audio"]}},
+            {"id": "", "name": "Broken", "architecture": {"input_modalities": ["audio"], "output_modalities": ["transcription"]}}
+        ]})).unwrap();
+        let ids: Vec<_> = transcription_models(catalog)
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(ids, vec!["a/stt", "z/stt"]);
+        assert!(serde_json::from_value::<OpenrouterCatalog>(
+            json!({"data": [{"id": "missing-fields"}]})
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn overlay_uses_target_display_origin_and_scale() {
+        let size = tauri::LogicalSize::new(380.0, 92.0);
+        for (origin, screen, scale, expected) in [
+            ((0, 0), (3024, 1964), 2.0, (566.0, 40.0)),
+            ((-1920, 120), (1920, 1080), 1.0, (-1150.0, 160.0)),
+            ((3840, -800), (3840, 2160), 2.0, (2690.0, -360.0)),
+        ] {
+            let position = overlay_position(origin.into(), screen.into(), size, scale);
+            assert_eq!(position, tauri::LogicalPosition::from(expected));
+        }
     }
 
     #[test]

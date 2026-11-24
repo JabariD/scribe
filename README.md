@@ -10,7 +10,7 @@ I wanted something simple: hotkey → speak → clipboard. No subscriptions, no 
 
 - **Global Hotkey**: `Cmd+Shift+Space` to start/stop recording
 - **Pause & Cancel**: Pause mid-recording or cancel with `Escape`
-- **OpenAI or on-device transcription**: Use OpenAI, or run NVIDIA Parakeet locally (private, offline, no API key, ~1 s after you stop)
+- **OpenAI, OpenRouter, or on-device transcription**: Use a cloud speech-to-text model, or run NVIDIA Parakeet locally (private, offline, no API key, ~1 s after you stop)
 - **Menubar App**: Lives in your system tray
 - **Auto-clipboard**: Transcriptions copied automatically
 - **Optional realtime mode**: Process speech while recording to reduce the wait after stopping
@@ -46,12 +46,16 @@ criteria are in the vendored library's README.
 ## First Run
 
 1. Click the Scribe icon in your menubar (or run in dev mode)
-2. In **Settings → Transcription**, either enter your OpenAI API key (get one at [platform.openai.com](https://platform.openai.com)) or choose **On this Mac** and download the local model (~670 MB)
+2. In **Settings → Transcription**, choose OpenAI and enter its API key, choose OpenRouter and enter its key plus a speech-to-text model, or choose **On this Mac** and download the local model (~670 MB). Cloud keys are stored separately in macOS Keychain.
 3. Press `Cmd+Shift+Space` to start recording
 4. Speak, then press the hotkey again (or click Stop)
 5. Text is automatically copied to your clipboard!
 
 ## Usage
+
+OpenRouter sends your recording after you stop to its dedicated [speech-to-text API](https://openrouter.ai/docs/guides/overview/multimodal/stt). The model picker loads its current transcription catalog when you open OpenRouter settings, refreshes every five minutes while that panel is selected, and includes a manual refresh. A failed refresh keeps the previous list and your saved selection. OpenRouter does not use Scribe's realtime mode or vocabulary hints. Optional transcript cleanup also runs on OpenRouter (`openai/gpt-6-luna`), so it uses your OpenRouter key whichever transcription provider you choose.
+
+The microphone overlay opens near the top center of your primary macOS display, including on first launch with multiple displays attached.
 
 | Action | Trigger |
 |--------|---------|
@@ -75,7 +79,7 @@ criteria are in the vendored library's README.
 - **cpal** - Audio capture
 - **OpenAI transcription models** (`gpt-transcribe` for saved recordings, `gpt-live-transcribe` while recording) - Speech-to-text
 - **NVIDIA Parakeet TDT 0.6B v3** (int8, via [transcribe-rs](https://github.com/cjpais/transcribe-rs) and ONNX Runtime) - Optional on-device speech-to-text, English
-- **OpenAI text model** (`gpt-4o-mini`) - Optional transcript cleanup
+- **GPT-6 Luna via OpenRouter** (`openai/gpt-6-luna`) - Optional transcript cleanup
 
 ## Permissions Required
 

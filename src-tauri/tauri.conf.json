@@ -79,10 +79,10 @@
     "windows": [
       {
         "fullscreen": false,
-        "height": 620,
+        "height": 700,
         "resizable": true,
         "title": "Scribe",
-        "width": 400,
+        "width": 520,
         "visible": false,
         "skipTaskbar": true,
         "decorations": false,

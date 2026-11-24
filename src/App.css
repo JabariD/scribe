@@ -1,8 +1,8 @@
 :root {
-  --bg: #0b0c0f;
-  --surface: #131419;
-  --surface-2: #1a1c22;
-  --surface-3: #21232b;
+  --bg: #151619;
+  --surface: #1c1d21;
+  --surface-2: #24252a;
+  --surface-3: #2d2f35;
   --hairline: rgba(255, 255, 255, 0.08);
   --hairline-strong: rgba(255, 255, 255, 0.16);
   --text: #f3f2ee;
@@ -92,8 +92,8 @@ textarea:focus-visible {
   display: flex;
   flex-direction: column;
   flex-shrink: 0;
-  gap: 10px;
-  padding: 12px 14px 10px;
+  gap: 18px;
+  padding: 22px 24px 16px;
   border-bottom: 1px solid var(--hairline);
   cursor: grab;
   user-select: none;
@@ -111,9 +111,17 @@ textarea:focus-visible {
 }
 
 .app-name {
-  font-size: 14px;
+  font-size: 18px;
   font-weight: 700;
   letter-spacing: -0.01em;
+}
+
+.app-subtitle {
+  display: block;
+  margin-top: 4px;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 400;
 }
 
 .status-chip {
@@ -151,15 +159,14 @@ textarea:focus-visible {
 .tab-bar {
   display: flex;
   gap: 1px;
-  padding: 2px;
-  border: 1px solid var(--hairline);
+  padding: 3px;
   border-radius: 8px;
-  background: #17191f;
+  background: var(--surface);
 }
 
 .tab-button {
   flex: 1;
-  min-height: 28px;
+  min-height: 34px;
   border-radius: 6px;
   color: var(--text-muted);
   font-size: 12px;
@@ -174,7 +181,7 @@ textarea:focus-visible {
 }
 
 .tab-button.active {
-  background: #2a2d35;
+  background: var(--surface-3);
   color: var(--text);
 }
 
@@ -195,7 +202,7 @@ textarea:focus-visible {
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
-  padding: 14px;
+  padding: 24px;
 }
 
 .panel::-webkit-scrollbar,
@@ -218,8 +225,58 @@ textarea::-webkit-scrollbar-thumb {
 .panel-stack {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 24px;
 }
+
+.panel-intro h1 {
+  margin: 0;
+  font-size: 23px;
+  font-weight: 650;
+  letter-spacing: -0.025em;
+}
+
+.panel-intro p {
+  margin: 6px 0 0;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.panel-intro + .panel-block {
+  border-top: 0;
+  padding-top: 0;
+}
+
+.model-label-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.field-error {
+  margin: 8px 0 0;
+  color: var(--error);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.advanced-setting {
+  margin-top: 16px;
+}
+
+.advanced-setting summary {
+  color: var(--text-muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+a {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+a:hover { text-decoration: underline; }
 
 .hero {
   display: flex;
@@ -348,7 +405,7 @@ kbd {
 }
 
 .panel-block {
-  padding-top: 16px;
+  padding-top: 24px;
   border-top: 1px solid var(--hairline);
 }
 
@@ -360,7 +417,7 @@ kbd {
 
 .panel-block h2 {
   margin: 0;
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 700;
 }
 
@@ -400,22 +457,27 @@ kbd {
 
 .field-label {
   display: block;
-  margin: 12px 0 5px;
+  margin: 16px 0 7px;
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
 }
 
 .field-input {
   width: 100%;
-  min-height: 32px;
-  padding: 7px 9px;
+  min-height: 38px;
+  padding: 9px 12px;
   border: 1px solid var(--hairline-strong);
   border-radius: 7px;
   background: var(--surface-2);
   color: var(--text);
   font-size: 12.5px;
   transition: border-color 0.12s ease;
+}
+
+.field-input:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 
 .field-input:hover {
@@ -465,7 +527,7 @@ select.field-input {
   display: flex;
   align-items: flex-start;
   gap: 10px;
-  margin-top: 10px;
+  margin-top: 16px;
   cursor: pointer;
 }
 

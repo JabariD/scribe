@@ -20,7 +20,7 @@ cd src-tauri && cargo test  # Rust tests
 
 ## Key Patterns
 - Global hotkey registered in Rust, emits event to frontend
-- Transcription provider is `openai` or `local`. Every path produces a raw transcript, then `finalize_transcript` applies optional OpenAI cleanup; in-recording failures (OpenAI realtime or local live session) fall back to the saved WAV
+- Transcription provider is `openai`, `openrouter`, or `local`. Every path produces a raw transcript, then `finalize_transcript` applies optional cleanup through OpenRouter (`openai/gpt-6-luna`, reasoning effort `none` for speed, no `temperature` since it is a reasoning model), using the OpenRouter key for every provider; in-recording failures (OpenAI realtime or local live session) fall back to the saved WAV
 - Local engine: NVIDIA Parakeet TDT 0.6B v3 int8 via `transcribe-rs` (ONNX Runtime, CPU, statically linked). Chosen over Whisper large-v3-turbo for better English accuracy and speed; the trade-off is no vocabulary prompt. Files are pinned to a Hugging Face commit and SHA-256 verified on download into `~/Library/Application Support/scribe/models/`
 - Parakeet slows sharply on long clips (M3 Pro: 27 s → 0.95 s, 155 s → 10.6 s whole-clip), so audio is cut into ≤30 s chunks at the quietest pause, and while recording the local session transcribes finished chunks so stopping waits only for the last one (~1 s at any length). The model loads at record start and unloads after 10 idle minutes. Benchmarks: ignored tests in `local.rs`
 - Recordings are resampled to 16 kHz before saving: a third of the upload size for OpenAI and the rate both engines expect. Max recording is 750 s (OpenAI 25 MB upload cap)
