@@ -52,7 +52,8 @@ enum Step {
     Begin,
     Finish,
     Discard,
-    TogglePause,
+    /// Pause (true) or resume (false); the target comes from the claimed phase.
+    SetPaused(bool),
     Dismiss,
     Ignore,
 }
@@ -82,6 +83,8 @@ pub enum Event {
         transcript: String,
         model: String,
         post_process_applied: bool,
+        /// Set when the transcript could not be copied; it is still delivered for history.
+        copy_error: Option<String>,
     },
     Error {
         message: String,
@@ -138,8 +141,8 @@ impl Dictation {
             (Command::Cancel, Phase::Recording | Phase::Paused) => {
                 (Step::Discard, Phase::Canceling)
             }
-            (Command::Pause, Phase::Recording) => (Step::TogglePause, Phase::Paused),
-            (Command::Pause, Phase::Paused) => (Step::TogglePause, Phase::Recording),
+            (Command::Pause, Phase::Recording) => (Step::SetPaused(true), Phase::Paused),
+            (Command::Pause, Phase::Paused) => (Step::SetPaused(false), Phase::Recording),
             (Command::Dismiss, Phase::Done) => (Step::Dismiss, Phase::Idle),
             (_, current) => (Step::Ignore, current),
         };
@@ -170,9 +173,8 @@ pub fn handle(app: &AppHandle, command: Command) {
         Step::Discard => {
             std::thread::spawn(move || discard(&app));
         }
-        Step::TogglePause => {
-            std::thread::spawn(move || toggle_pause(&app));
-        }
+        // Applied inline so pause events keep the order their claims were made in.
+        Step::SetPaused(paused) => set_paused(&app, paused),
         Step::Dismiss => {
             app.tray_handle().set_title("").ok();
             emit(&app, Event::Idle);
@@ -285,8 +287,18 @@ async fn finish(app: &AppHandle) {
     match transcribe(app, engine).await {
         Ok(event) => {
             app.state::<Dictation>().set_phase(Phase::Done);
-            app.tray_handle().set_title("✅").ok();
-            play(app, "success");
+            let copy_error = match &event {
+                Event::Success { copy_error, .. } => copy_error.clone(),
+                _ => None,
+            };
+            if let Some(message) = &copy_error {
+                log(app, message, "error");
+            }
+            let copied = copy_error.is_none();
+            app.tray_handle()
+                .set_title(if copied { "✅" } else { "❌" })
+                .ok();
+            play(app, if copied { "success" } else { "error" });
             emit(app, event);
         }
         Err(message) => fail(app, message, Stage::Finish),
@@ -317,7 +329,13 @@ async fn transcribe(app: &AppHandle, engine: Engine) -> Result<Event, String> {
 
     app.tray_handle().set_title("⏳").ok();
     // Cleanup settings are read now, not at start, so a change made mid-recording applies.
-    let settings = config::get_settings()?;
+    let settings = match config::get_settings() {
+        Ok(settings) => settings,
+        Err(error) => {
+            engine.cancel(app);
+            return Err(error);
+        }
+    };
     log(
         app,
         if settings.post_process_enabled {
@@ -350,23 +368,30 @@ async fn transcribe(app: &AppHandle, engine: Engine) -> Result<Event, String> {
         log(app, &format!("Post-processing skipped: {error}"), "error");
     }
 
-    app.clipboard_manager()
+    let copy_error = match app
+        .clipboard_manager()
         .write_text(cleaned.transcript.clone())
-        .map_err(|error| format!("Failed to copy transcript: {error}"))?;
-    log(
-        app,
-        if cleaned.post_process_applied {
-            "Cleaned transcript copied to clipboard"
-        } else {
-            "Transcript copied to clipboard"
-        },
-        "success",
-    );
+    {
+        Ok(()) => {
+            log(
+                app,
+                if cleaned.post_process_applied {
+                    "Cleaned transcript copied to clipboard"
+                } else {
+                    "Transcript copied to clipboard"
+                },
+                "success",
+            );
+            None
+        }
+        Err(error) => Some(format!("Failed to copy transcript: {error}")),
+    };
 
     Ok(Event::Success {
         transcript: cleaned.transcript,
         model: raw.model,
         post_process_applied: cleaned.post_process_applied,
+        copy_error,
     })
 }
 
@@ -385,8 +410,8 @@ fn discard(app: &AppHandle) {
     emit(app, Event::Idle);
 }
 
-fn toggle_pause(app: &AppHandle) {
-    let paused = app.state::<Arc<RecordingState>>().toggle_pause();
+fn set_paused(app: &AppHandle, paused: bool) {
+    app.state::<Arc<RecordingState>>().set_paused(paused);
     play(app, "pause");
     app.tray_handle()
         .set_title(if paused { "⏸️" } else { "🔴" })
@@ -451,12 +476,12 @@ mod tests {
     #[test]
     fn pause_flips_and_cancel_discards_from_either_state() {
         let dictation = dictation_in(Phase::Recording);
-        assert_eq!(dictation.claim(Command::Pause), Step::TogglePause);
+        assert_eq!(dictation.claim(Command::Pause), Step::SetPaused(true));
         assert_eq!(dictation.claim(Command::Stop), Step::Finish);
 
         let paused = dictation_in(Phase::Paused);
-        assert_eq!(paused.claim(Command::Pause), Step::TogglePause);
-        assert_eq!(paused.claim(Command::Pause), Step::TogglePause);
+        assert_eq!(paused.claim(Command::Pause), Step::SetPaused(false));
+        assert_eq!(paused.claim(Command::Pause), Step::SetPaused(true));
         assert_eq!(paused.claim(Command::Cancel), Step::Discard);
         // The new recording waits until the discarded one has released the microphone.
         assert_eq!(paused.claim(Command::Toggle), Step::Ignore);

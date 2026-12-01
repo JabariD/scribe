@@ -5,7 +5,7 @@ export type Status = 'idle' | 'starting' | 'recording' | 'paused' | 'processing'
 export type DictationCommand = 'toggle' | 'stop' | 'cancel' | 'pause' | 'dismiss'
 export type DictationEvent =
   | { phase: 'idle' | 'starting' | 'recording' | 'paused' | 'processing' }
-  | { phase: 'success'; transcript: string; model: string; post_process_applied: boolean }
+  | { phase: 'success'; transcript: string; model: string; post_process_applied: boolean; copy_error: string | null }
   | { phase: 'error'; message: string; stage: 'setup' | 'start' | 'finish' }
 export type AppLogLevel = 'info' | 'success' | 'error'
 

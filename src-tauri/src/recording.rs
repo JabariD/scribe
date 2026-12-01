@@ -106,15 +106,12 @@ impl RecordingState {
         self.live_audio_dropped_samples.load(Ordering::SeqCst)
     }
 
-    /// Toggle pause state - returns new paused state
-    pub fn toggle_pause(&self) -> bool {
-        let was_paused = self.is_paused.load(Ordering::SeqCst);
-        let now_paused = !was_paused;
-        self.is_paused.store(now_paused, Ordering::SeqCst);
-        if now_paused {
+    /// Set the pause state explicitly. Unlike a toggle, repeating it cannot invert the state.
+    pub fn set_paused(&self, paused: bool) {
+        self.is_paused.store(paused, Ordering::SeqCst);
+        if paused {
             *self.audio_level.lock() = 0.0;
         }
-        now_paused
     }
 
     /// Check if currently recording (not stopped)
@@ -259,9 +256,8 @@ mod tests {
         let state = RecordingState::default();
         state.start();
 
-        let is_paused = state.toggle_pause();
+        state.set_paused(true);
 
-        assert!(is_paused);
         assert!(state.is_active()); // still "recording" session
         assert!(state.is_paused());
         assert!(!state.should_capture()); // but not capturing
@@ -271,11 +267,10 @@ mod tests {
     fn test_resume_from_pause() {
         let state = RecordingState::default();
         state.start();
-        state.toggle_pause(); // pause
+        state.set_paused(true);
+        state.set_paused(false);
 
-        let is_paused = state.toggle_pause(); // resume
-
-        assert!(!is_paused);
+        assert!(!state.is_paused());
         assert!(state.should_capture());
     }
 
@@ -285,10 +280,10 @@ mod tests {
         state.start();
         state.push_samples(&[0.1, 0.2]);
 
-        state.toggle_pause();
+        state.set_paused(true);
         state.push_samples(&[0.3, 0.4]); // should be ignored
 
-        state.toggle_pause();
+        state.set_paused(false);
         state.push_samples(&[0.5, 0.6]);
 
         let samples = state.samples.lock();
@@ -317,7 +312,7 @@ mod tests {
     fn test_stop_also_clears_pause() {
         let state = RecordingState::default();
         state.start();
-        state.toggle_pause();
+        state.set_paused(true);
 
         state.stop();
 

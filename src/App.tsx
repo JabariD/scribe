@@ -401,7 +401,8 @@ function App() {
   const handleDictationEvent = useCallback(async (event: DictationEvent) => {
     const previous = previousPhaseRef.current
     previousPhaseRef.current = event.phase
-    setStatus(event.phase)
+    // Idle waits until the window has hidden, so the fading pill keeps its last look.
+    if (event.phase !== 'idle') setStatus(event.phase)
 
     switch (event.phase) {
       case 'starting':
@@ -431,6 +432,11 @@ function App() {
       case 'success':
         setTranscript(event.transcript)
         history.add(event.transcript, event.model, event.post_process_applied)
+        if (event.copy_error) {
+          setStatus('error')
+          await presentError(event.copy_error, 'finish')
+          return
+        }
         await sendNotification({ title: 'Scribe', body: 'Copied to clipboard' })
         scheduleHide(SUCCESS_HIDE_DELAY_MS)
         return
@@ -442,6 +448,7 @@ function App() {
         clearHideTimer()
         clearLevelPolling()
         await hideWindow()
+        setStatus('idle')
         changeViewMode('settings')
         setAudioLevel(0)
         resetWaveform()
@@ -455,10 +462,15 @@ function App() {
   dictationEventRef.current = handleDictationEvent
 
   useEffect(() => {
+    // Handlers await window animations, so run them one at a time in arrival order; otherwise
+    // a fast restart's overlay can be shown and then hidden by the previous session's idle.
+    let pending = Promise.resolve()
     const unlistenPhase = listen<DictationEvent>('dictation', (event) => {
-      dictationEventRef.current(event.payload).catch((windowError) => {
-        console.error('Failed to show dictation state:', windowError)
-      })
+      pending = pending
+        .then(() => dictationEventRef.current(event.payload))
+        .catch((windowError) => {
+          console.error('Failed to show dictation state:', windowError)
+        })
     })
     const unlistenLog = listen<{ message: string; level: AppLogLevel }>('dictation-log', (event) => {
       addLog(event.payload.message, event.payload.level)
