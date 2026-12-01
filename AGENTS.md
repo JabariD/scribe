@@ -4,7 +4,10 @@ macOS voice-to-text app. Tauri + React + Rust.
 
 ## Structure
 ```
-src/App.tsx                # React UI: renders dictation events, settings, history, log
+src/App.tsx                # React shell: windows, settings form, log; renders dictation events
+src/dictation.ts           # Types mirroring the Rust dictation Command and Event
+src/overlay.tsx            # Recording pill: waveform and pause/cancel/stop controls
+src/history.tsx            # Transcript history hook (localStorage + WAV retention) and its tab
 src-tauri/src/main.rs      # Tauri setup: tray, global hotkey, window helpers, command list
 src-tauri/src/dictation.rs # The dictation session: phase machine, start/finish/cancel, events
 src-tauri/src/engine.rs    # Provider seam: picks OpenAI file/realtime, OpenRouter, or local
