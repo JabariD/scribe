@@ -297,13 +297,9 @@ function App() {
     }
   }, [addLog])
 
-  const persistSetting = useCallback(async (
-    label: string,
-    command: string,
-    args: Record<string, unknown>,
-  ) => {
+  const persistSetting = useCallback(async (label: string, patch: Partial<Settings>) => {
     try {
-      await invoke(command, args)
+      await invoke('update_settings', { patch })
     } catch (saveError) {
       const message = `Failed to save ${label}: ${saveError}`
       setError(message)
@@ -311,18 +307,13 @@ function App() {
     }
   }, [addLog])
 
-  const scheduleSettingSave = useCallback((
-    key: string,
-    label: string,
-    command: string,
-    args: Record<string, unknown>,
-  ) => {
+  const scheduleSettingSave = useCallback((key: string, label: string, patch: Partial<Settings>) => {
     const pendingTimer = settingSaveTimersRef.current[key]
     if (pendingTimer !== undefined) window.clearTimeout(pendingTimer)
 
     settingSaveTimersRef.current[key] = window.setTimeout(() => {
       delete settingSaveTimersRef.current[key]
-      persistSetting(label, command, args)
+      persistSetting(label, patch)
     }, 350)
   }, [persistSetting])
 
@@ -596,34 +587,34 @@ function App() {
 
   const handleApiKeyChange = (key: string) => {
     setApiKey(key)
-    scheduleSettingSave('api-key', 'API key', 'set_api_key', { apiKey: key })
+    scheduleSettingSave('api-key', 'API key', { api_key: key })
   }
 
   const handleOpenrouterApiKeyChange = (key: string) => {
     setOpenrouterApiKey(key)
-    scheduleSettingSave('openrouter-api-key', 'OpenRouter API key', 'set_openrouter_api_key', { apiKey: key })
+    scheduleSettingSave('openrouter-api-key', 'OpenRouter API key', { openrouter_api_key: key })
   }
 
   const handleOpenrouterModelChange = async (model: string) => {
     setOpenrouterModel(model)
-    await persistSetting('OpenRouter model', 'set_openrouter_model', { model })
+    await persistSetting('OpenRouter model', { openrouter_model: model })
   }
 
   const handleShowRecordingOverlayChange = async (enabled: boolean) => {
     setShowRecordingOverlay(enabled)
-    await persistSetting('recording HUD preference', 'set_show_recording_overlay', { showRecordingOverlay: enabled })
+    await persistSetting('recording HUD preference', { show_recording_overlay: enabled })
   }
 
   const handleRealtimeTranscriptionChange = async (enabled: boolean) => {
     setRealtimeTranscriptionEnabled(enabled)
     addLog(enabled ? 'Realtime transcription enabled' : 'Realtime transcription disabled')
-    await persistSetting('realtime transcription preference', 'set_realtime_transcription_enabled', { realtimeTranscriptionEnabled: enabled })
+    await persistSetting('realtime transcription preference', { realtime_transcription_enabled: enabled })
   }
 
   const handleTranscriptionProviderChange = async (provider: TranscriptionProvider) => {
     setTranscriptionProvider(provider)
     addLog(`Using ${provider === 'local' ? 'local' : provider === 'openrouter' ? 'OpenRouter' : 'OpenAI'} transcription`)
-    await persistSetting('transcription provider', 'set_transcription_provider', { transcriptionProvider: provider })
+    await persistSetting('transcription provider', { transcription_provider: provider })
   }
 
   const downloadLocalModel = async () => {
@@ -645,18 +636,18 @@ function App() {
 
   const handlePromptChange = (nextPrompt: string) => {
     setPrompt(nextPrompt)
-    scheduleSettingSave('prompt', 'vocabulary hints', 'set_prompt', { prompt: nextPrompt })
+    scheduleSettingSave('prompt', 'vocabulary hints', { prompt: nextPrompt })
   }
 
   const handlePostProcessEnabledChange = async (enabled: boolean) => {
     setPostProcessEnabled(enabled)
     addLog(enabled ? 'Post-processing enabled' : 'Post-processing disabled')
-    await persistSetting('post-processing preference', 'set_post_process_enabled', { postProcessEnabled: enabled })
+    await persistSetting('post-processing preference', { post_process_enabled: enabled })
   }
 
   const handlePostProcessPromptChange = (nextPrompt: string) => {
     setPostProcessPrompt(nextPrompt)
-    scheduleSettingSave('post-process-prompt', 'post-processing prompt', 'set_post_process_prompt', { postProcessPrompt: nextPrompt })
+    scheduleSettingSave('post-process-prompt', 'post-processing prompt', { post_process_prompt: nextPrompt })
   }
 
   const startRecording = useCallback(async () => {

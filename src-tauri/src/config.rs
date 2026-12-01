@@ -155,57 +155,62 @@ pub fn get_settings() -> Result<Settings, String> {
     })
 }
 
-#[tauri::command]
-pub fn set_api_key(api_key: String) -> Result<(), String> {
-    set_api_key_in_keychain(&api_key)?;
+/// A partial settings change from the UI. Only the fields present are written; unknown
+/// fields are rejected so a misspelled key fails loudly instead of being dropped.
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct SettingsPatch {
+    api_key: Option<String>,
+    openrouter_api_key: Option<String>,
+    openrouter_model: Option<String>,
+    show_recording_overlay: Option<bool>,
+    realtime_transcription_enabled: Option<bool>,
+    prompt: Option<String>,
+    post_process_enabled: Option<bool>,
+    post_process_prompt: Option<String>,
+    transcription_provider: Option<TranscriptionProvider>,
+}
 
-    update_config(|config| config.api_key = None)
+impl SettingsPatch {
+    /// Copies the preference fields onto `config`. API keys are not stored here; setting the
+    /// OpenAI key only clears the legacy plaintext copy, since the key now lives in Keychain.
+    fn apply_to(self, config: &mut Config) {
+        if self.api_key.is_some() {
+            config.api_key = None;
+        }
+        if let Some(model) = self.openrouter_model {
+            config.openrouter_model = Some(model);
+        }
+        if let Some(show) = self.show_recording_overlay {
+            config.show_recording_overlay = Some(show);
+        }
+        if let Some(enabled) = self.realtime_transcription_enabled {
+            config.realtime_transcription_enabled = Some(enabled);
+        }
+        if let Some(prompt) = self.prompt {
+            config.prompt = Some(prompt);
+        }
+        if let Some(enabled) = self.post_process_enabled {
+            config.post_process_enabled = Some(enabled);
+        }
+        if let Some(prompt) = self.post_process_prompt {
+            config.post_process_prompt = Some(prompt);
+        }
+        if let Some(provider) = self.transcription_provider {
+            config.transcription_provider = Some(provider);
+        }
+    }
 }
 
 #[tauri::command]
-pub fn set_openrouter_api_key(api_key: String) -> Result<(), String> {
-    set_keychain_key(KEYCHAIN_ACCOUNT_OPENROUTER_API_KEY, api_key.trim())
-}
-
-#[tauri::command]
-pub fn set_openrouter_model(model: String) -> Result<(), String> {
-    update_config(|config| config.openrouter_model = Some(model))
-}
-
-#[tauri::command]
-pub fn set_show_recording_overlay(show_recording_overlay: bool) -> Result<(), String> {
-    update_config(|config| config.show_recording_overlay = Some(show_recording_overlay))
-}
-
-#[tauri::command]
-pub fn set_realtime_transcription_enabled(
-    realtime_transcription_enabled: bool,
-) -> Result<(), String> {
-    update_config(|config| {
-        config.realtime_transcription_enabled = Some(realtime_transcription_enabled)
-    })
-}
-
-#[tauri::command]
-pub fn set_prompt(prompt: String) -> Result<(), String> {
-    update_config(|config| config.prompt = Some(prompt))
-}
-
-#[tauri::command]
-pub fn set_post_process_enabled(post_process_enabled: bool) -> Result<(), String> {
-    update_config(|config| config.post_process_enabled = Some(post_process_enabled))
-}
-
-#[tauri::command]
-pub fn set_post_process_prompt(post_process_prompt: String) -> Result<(), String> {
-    update_config(|config| config.post_process_prompt = Some(post_process_prompt))
-}
-
-#[tauri::command]
-pub fn set_transcription_provider(
-    transcription_provider: TranscriptionProvider,
-) -> Result<(), String> {
-    update_config(|config| config.transcription_provider = Some(transcription_provider))
+pub fn update_settings(patch: SettingsPatch) -> Result<(), String> {
+    if let Some(api_key) = &patch.api_key {
+        set_api_key_in_keychain(api_key)?;
+    }
+    if let Some(api_key) = &patch.openrouter_api_key {
+        set_keychain_key(KEYCHAIN_ACCOUNT_OPENROUTER_API_KEY, api_key.trim())?;
+    }
+    update_config(|config| patch.apply_to(config))
 }
 
 #[cfg(test)]
@@ -274,5 +279,38 @@ mod tests {
         assert!(error.contains("Failed to parse config"));
 
         fs::remove_dir_all(&directory).expect("remove config test directory");
+    }
+
+    #[test]
+    fn settings_patch_writes_only_the_fields_it_carries() {
+        let mut config = Config {
+            api_key: Some("legacy".into()),
+            prompt: Some("keep me".into()),
+            ..Config::default()
+        };
+        let patch: SettingsPatch = serde_json::from_value(json!({
+            "api_key": "sk-new",
+            "transcription_provider": "local",
+            "post_process_enabled": true
+        }))
+        .unwrap();
+
+        patch.apply_to(&mut config);
+
+        assert_eq!(config.api_key, None);
+        assert_eq!(config.prompt.as_deref(), Some("keep me"));
+        assert_eq!(
+            config.transcription_provider,
+            Some(TranscriptionProvider::Local)
+        );
+        assert_eq!(config.post_process_enabled, Some(true));
+        assert_eq!(config.show_recording_overlay, None);
+    }
+
+    #[test]
+    fn settings_patch_rejects_unknown_fields() {
+        let error = serde_json::from_value::<SettingsPatch>(json!({ "promt": "typo" }))
+            .expect_err("misspelled field should be rejected");
+        assert!(error.to_string().contains("promt"));
     }
 }
