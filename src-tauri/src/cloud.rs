@@ -3,14 +3,16 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-#[derive(Serialize)]
+/// A transcript after the optional cleanup pass. Cleanup never fails the transcript: on
+/// error the raw text is kept and the reason is reported in `post_process_error`.
 pub struct TranscriptionResult {
-    transcript: String,
-    post_process_applied: bool,
-    post_process_error: Option<String>,
+    pub transcript: String,
+    pub post_process_applied: bool,
+    pub post_process_error: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -24,6 +26,7 @@ struct FileTranscriptionResponse {
 const POST_PROCESS_MODEL: &str = "openai/gpt-6-luna";
 const POST_PROCESS_REASONING_EFFORT: &str = "none";
 const TRANSCRIPTION_LANGUAGE: &str = "en";
+pub const FILE_TRANSCRIPTION_MODEL: &str = "gpt-transcribe";
 pub const DEFAULT_POST_PROCESS_PROMPT: &str = "Clean up this voice transcript. Remove filler words like um, uh, ah, and you know. Fix punctuation, capitalization, spelling, and grammar. Preserve the speaker's meaning, wording, tone, and formatting as much as possible. Return only the cleaned transcript.";
 // Keep mono 16 kHz PCM16 WAV uploads below the Transcriptions API's 25 MB limit.
 pub const MAX_TRANSCRIPTION_FILE_BYTES: u64 = 24_000_000;
@@ -110,18 +113,12 @@ pub async fn get_openrouter_models() -> Result<Vec<OpenrouterModel>, String> {
     Ok(transcription_models(catalog))
 }
 
-#[tauri::command]
 pub async fn transcribe_openrouter(
-    audio_path: String,
-    api_key: String,
-    model: String,
+    audio_path: &Path,
+    api_key: &str,
+    model: &str,
 ) -> Result<String, String> {
     use base64::Engine;
-    if api_key.trim().is_empty() || model.trim().is_empty() {
-        return Err(
-            "Choose an OpenRouter speech-to-text model and enter your API key in Settings".into(),
-        );
-    }
     let audio = tokio::fs::read(audio_path)
         .await
         .map_err(|e| format!("Failed to read audio file: {e}"))?;
@@ -155,9 +152,10 @@ pub async fn transcribe_openrouter(
 
 /// Opens the HTTPS connection to OpenAI while the user is still speaking, so the upload
 /// after they stop skips DNS, TCP, and TLS setup.
-#[tauri::command]
-pub fn prewarm_openai_connection() -> Result<(), String> {
-    let client = api_client()?;
+pub fn prewarm_openai_connection() {
+    let Ok(client) = api_client() else {
+        return;
+    };
     tauri::async_runtime::spawn(async move {
         client
             .head("https://api.openai.com/v1/models")
@@ -166,7 +164,6 @@ pub fn prewarm_openai_connection() -> Result<(), String> {
             .await
             .ok();
     });
-    Ok(())
 }
 
 pub fn post_process_request_body(system_prompt: &str, transcript: &str) -> serde_json::Value {
@@ -190,17 +187,19 @@ pub async fn post_process_transcript(
     client: &reqwest::Client,
     api_key: &str,
     transcript: &str,
-    prompt: Option<String>,
+    prompt: &str,
 ) -> Result<String, String> {
-    let system_prompt = prompt
-        .filter(|p| !p.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_POST_PROCESS_PROMPT.to_string());
+    let system_prompt = if prompt.trim().is_empty() {
+        DEFAULT_POST_PROCESS_PROMPT
+    } else {
+        prompt
+    };
 
     let response = client
         .post("https://openrouter.ai/api/v1/chat/completions")
         .bearer_auth(api_key.trim())
         .timeout(API_REQUEST_TIMEOUT)
-        .json(&post_process_request_body(&system_prompt, transcript))
+        .json(&post_process_request_body(system_prompt, transcript))
         .send()
         .await
         .map_err(|e| format!("Post-process request failed: {e}"))?;
@@ -228,20 +227,16 @@ pub async fn post_process_transcript(
     Ok(cleaned)
 }
 
-#[tauri::command]
-pub async fn transcribe(
-    audio_path: String,
-    api_key: String,
-    prompt: Option<String>,
-) -> Result<String, String> {
+/// Transcribes a saved recording with OpenAI. `prompt` holds vocabulary hints; empty means none.
+pub async fn transcribe(audio_path: &Path, api_key: &str, prompt: &str) -> Result<String, String> {
     let client = api_client()?;
 
     // Read the audio file
-    let audio_data = tokio::fs::read(&audio_path)
+    let audio_data = tokio::fs::read(audio_path)
         .await
         .map_err(|e| format!("Failed to read audio file: {e}"))?;
 
-    let file_name = std::path::Path::new(&audio_path)
+    let file_name = audio_path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("audio.wav")
@@ -254,15 +249,13 @@ pub async fn transcribe(
         .map_err(|e| e.to_string())?;
 
     let mut form = reqwest::multipart::Form::new()
-        .text("model", "gpt-transcribe")
+        .text("model", FILE_TRANSCRIPTION_MODEL)
         .text("languages[]", TRANSCRIPTION_LANGUAGE)
         .part("file", part);
 
     // Add prompt for technical term recognition (e.g., code terms, proper nouns)
-    if let Some(p) = prompt {
-        if !p.is_empty() {
-            form = form.text("prompt", p);
-        }
+    if !prompt.is_empty() {
+        form = form.text("prompt", prompt.to_string());
     }
 
     // Send to OpenAI
@@ -289,41 +282,37 @@ pub async fn transcribe(
         .to_string())
 }
 
-/// Applies the optional OpenRouter cleanup pass; `api_key` is the OpenRouter key. Cleanup failures keep the raw transcript.
-#[tauri::command]
+/// Applies the optional OpenRouter cleanup pass; `api_key` is the OpenRouter key and an
+/// empty `prompt` means the default instructions.
 pub async fn finalize_transcript(
     transcript: String,
-    api_key: String,
+    api_key: &str,
     post_process_enabled: bool,
-    post_process_prompt: Option<String>,
-) -> Result<TranscriptionResult, String> {
+    prompt: &str,
+) -> TranscriptionResult {
+    let raw = |error: Option<String>| TranscriptionResult {
+        transcript: transcript.clone(),
+        post_process_applied: false,
+        post_process_error: error,
+    };
     if !post_process_enabled {
-        return Ok(TranscriptionResult {
-            transcript,
-            post_process_applied: false,
-            post_process_error: None,
-        });
+        return raw(None);
     }
     if api_key.trim().is_empty() {
-        return Ok(TranscriptionResult {
-            transcript,
-            post_process_applied: false,
-            post_process_error: Some("Cleanup needs an OpenRouter API key".into()),
-        });
+        return raw(Some("Cleanup needs an OpenRouter API key".into()));
     }
 
-    let client = api_client()?;
-    match post_process_transcript(client, &api_key, &transcript, post_process_prompt).await {
-        Ok(cleaned) => Ok(TranscriptionResult {
+    let cleaned = match api_client() {
+        Ok(client) => post_process_transcript(client, api_key, &transcript, prompt).await,
+        Err(error) => Err(error),
+    };
+    match cleaned {
+        Ok(cleaned) => TranscriptionResult {
             transcript: cleaned,
             post_process_applied: true,
             post_process_error: None,
-        }),
-        Err(error) => Ok(TranscriptionResult {
-            transcript,
-            post_process_applied: false,
-            post_process_error: Some(error),
-        }),
+        },
+        Err(error) => raw(Some(error)),
     }
 }
 

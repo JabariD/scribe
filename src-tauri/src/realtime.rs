@@ -8,7 +8,7 @@ use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 const REALTIME_URL: &str = "wss://api.openai.com/v1/realtime?intent=transcription";
 const TARGET_SAMPLE_RATE: u32 = 24_000;
 const TRANSCRIPTION_LANGUAGE: &str = "en";
-const LIVE_TRANSCRIPTION_MODEL: &str = "gpt-live-transcribe";
+pub const LIVE_TRANSCRIPTION_MODEL: &str = "gpt-live-transcribe";
 
 /// Streams microphone chunks to OpenAI and returns the final transcript when the producer closes.
 pub async fn transcribe_audio_stream(

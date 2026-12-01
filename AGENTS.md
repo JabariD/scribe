@@ -4,11 +4,18 @@ macOS voice-to-text app. Tauri + React + Rust.
 
 ## Structure
 ```
-src/App.tsx              # React UI, recording state
-src-tauri/src/main.rs    # Rust: commands, OpenAI API, tray, hotkeys
-src-tauri/src/audio.rs   # 16 kHz resampling and WAV I/O shared by all engines
-src-tauri/src/local.rs   # On-device Parakeet engine: download, chunked + live transcription
-src-tauri/src/realtime.rs # OpenAI realtime websocket transcription
+src/App.tsx                # React UI: renders dictation events, settings, history, log
+src-tauri/src/main.rs      # Tauri setup: tray, global hotkey, window helpers, command list
+src-tauri/src/dictation.rs # The dictation session: phase machine, start/finish/cancel, events
+src-tauri/src/engine.rs    # Provider seam: picks OpenAI file/realtime, OpenRouter, or local
+src-tauri/src/capture.rs   # Microphone thread and the recording time limit
+src-tauri/src/recording.rs # Recording buffer, pause, and per-session ids
+src-tauri/src/cloud.rs     # OpenAI/OpenRouter HTTP: transcription, model catalog, cleanup
+src-tauri/src/config.rs    # config.json preferences and Keychain API keys
+src-tauri/src/storage.rs   # Saving and pruning recordings
+src-tauri/src/audio.rs     # 16 kHz resampling and WAV I/O shared by all engines
+src-tauri/src/local.rs     # On-device Parakeet engine: download, chunked + live transcription
+src-tauri/src/realtime.rs  # OpenAI realtime websocket transcription
 ```
 
 ## Commands
@@ -19,8 +26,10 @@ cd src-tauri && cargo test  # Rust tests
 ```
 
 ## Key Patterns
-- Global hotkey registered in Rust, emits event to frontend
-- Transcription provider is `openai`, `openrouter`, or `local`. Every path produces a raw transcript, then `finalize_transcript` applies optional cleanup through OpenRouter (`openai/gpt-6-luna`, reasoning effort `none` for speed, no `temperature` since it is a reasoning model), using the OpenRouter key for every provider; in-recording failures (OpenAI realtime or local live session) fall back to the saved WAV
+- Rust owns the dictation session. The global hotkey, Escape, and the time limit call `dictation::handle` directly; the UI sends `dictation_command` (`toggle`, `stop`, `cancel`, `pause`, `dismiss`) and renders the `dictation` event (phase plus result or error) and `dictation-log` entries. `Dictation::claim` decides and moves the phase under one lock, so overlapping commands cannot both act; do not add recording state or transition guards in React. Rust also writes the clipboard, tray title, and sounds
+- Commands that arrive while a start, finish, or cancel is in flight are ignored, not queued
+- Settings writes go through one `update_settings` patch (same field names as `get_settings`); unknown fields are rejected
+- Transcription provider is `openai`, `openrouter`, or `local`. Each provider is an `Engine` variant; every path produces a raw transcript, then `finalize_transcript` applies optional cleanup through OpenRouter (`openai/gpt-6-luna`, reasoning effort `none` for speed, no `temperature` since it is a reasoning model), using the OpenRouter key for every provider; in-recording failures (OpenAI realtime or local live session) fall back to the saved WAV
 - Local engine: NVIDIA Parakeet TDT 0.6B v3 int8 via `transcribe-rs` (ONNX Runtime, CPU, statically linked). Chosen over Whisper large-v3-turbo for better English accuracy and speed; the trade-off is no vocabulary prompt. Files are pinned to a Hugging Face commit and SHA-256 verified on download into `~/Library/Application Support/scribe/models/`
 - Parakeet slows sharply on long clips (M3 Pro: 27 s → 0.95 s, 155 s → 10.6 s whole-clip), so audio is cut into ≤30 s chunks at the quietest pause, and while recording the local session transcribes finished chunks so stopping waits only for the last one (~1 s at any length). The model loads at record start and unloads after 10 idle minutes. Benchmarks: ignored tests in `local.rs`
 - Recordings are resampled to 16 kHz before saving: a third of the upload size for OpenAI and the rate both engines expect. Max recording is 750 s (OpenAI 25 MB upload cap)

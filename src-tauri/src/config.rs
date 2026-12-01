@@ -31,15 +31,15 @@ pub enum TranscriptionProvider {
 /// Everything the UI needs at launch, read from disk and Keychain once.
 #[derive(Serialize)]
 pub struct Settings {
-    api_key: String,
-    openrouter_api_key: String,
-    openrouter_model: String,
-    show_recording_overlay: bool,
-    realtime_transcription_enabled: bool,
-    prompt: String,
-    post_process_enabled: bool,
-    post_process_prompt: String,
-    transcription_provider: TranscriptionProvider,
+    pub api_key: String,
+    pub openrouter_api_key: String,
+    pub openrouter_model: String,
+    pub show_recording_overlay: bool,
+    pub realtime_transcription_enabled: bool,
+    pub prompt: String,
+    pub post_process_enabled: bool,
+    pub post_process_prompt: String,
+    pub transcription_provider: TranscriptionProvider,
 }
 
 const KEYCHAIN_SERVICE: &str = "com.scribe.app";

@@ -5,10 +5,15 @@ import { sendNotification } from '@tauri-apps/api/notification'
 import { listen } from '@tauri-apps/api/event'
 import { appWindow, LogicalSize } from '@tauri-apps/api/window'
 
-type Status = 'idle' | 'recording' | 'paused' | 'processing' | 'success' | 'error'
+type Status = 'idle' | 'starting' | 'recording' | 'paused' | 'processing' | 'success' | 'error'
+// The Rust dictation session owns the lifecycle; these mirror dictation.rs `Command` and `Event`.
+type DictationCommand = 'toggle' | 'stop' | 'cancel' | 'pause' | 'dismiss'
+type DictationEvent =
+  | { phase: 'idle' | 'starting' | 'recording' | 'paused' | 'processing' }
+  | { phase: 'success'; transcript: string; model: string; post_process_applied: boolean }
+  | { phase: 'error'; message: string; stage: 'setup' | 'start' | 'finish' }
 type ViewMode = 'settings' | 'overlay'
-// 'starting' covers the moment between the hotkey and the microphone opening.
-type OverlayState = 'starting' | Exclude<Status, 'idle'>
+type OverlayState = Exclude<Status, 'idle'>
 type SettingsTab = 'record' | 'settings' | 'history' | 'log'
 type AppLogLevel = 'info' | 'success' | 'error'
 type TranscriptionProvider = 'openai' | 'openrouter' | 'local'
@@ -51,12 +56,6 @@ type TranscriptHistoryEntry = {
   transcript: string
   model: string
   postProcessApplied: boolean
-}
-
-type TranscriptionResult = {
-  transcript: string
-  post_process_applied: boolean
-  post_process_error: string | null
 }
 
 type RecordingPruneResult = {
@@ -208,10 +207,6 @@ function isRecordingStatus(status: Status) {
   return status === 'recording' || status === 'paused'
 }
 
-function canStartRecording(status: Status) {
-  return status === 'idle' || status === 'success' || status === 'error'
-}
-
 function shouldShowSettingsForError(message: string) {
   const normalized = message.toLowerCase()
   return (
@@ -223,14 +218,7 @@ function shouldShowSettingsForError(message: string) {
 }
 
 function App() {
-  const [status, setStatusState] = useState<Status>('idle')
-  // Mirrors `status` synchronously. Recording transitions read this instead of the render's
-  // `status`, which can be stale when a hotkey fires before React re-renders.
-  const statusRef = useRef<Status>('idle')
-  const setStatus = useCallback((next: Status) => {
-    statusRef.current = next
-    setStatusState(next)
-  }, [])
+  const [status, setStatus] = useState<Status>('idle')
   const [viewMode, setViewMode] = useState<ViewMode>('settings')
   const [transcript, setTranscript] = useState<string>('')
   const [error, setError] = useState<string>('')
@@ -263,9 +251,7 @@ function App() {
   const levelRef = useRef(0)
   const viewModeRef = useRef<ViewMode>('settings')
   const overlayVisibleRef = useRef(false)
-  const liveTranscriptionStartedRef = useRef(false)
-  const localTranscriptionStartedRef = useRef(false)
-  const transitionInProgressRef = useRef(false)
+  const previousPhaseRef = useRef<Status>('idle')
   const settingSaveTimersRef = useRef<Record<string, number>>({})
 
   const addLog = useCallback((message: string, level: AppLogLevel = 'info') => {
@@ -448,25 +434,17 @@ function App() {
     setSettingsOpenCount((count) => count + 1)
   }, [changeViewMode, clearHideTimer])
 
-  const returnToIdleAndHide = useCallback(async () => {
-    clearHideTimer()
-    clearLevelPolling()
-    invoke('set_tray_status', { status: 'idle' }).catch(() => {})
-    await hideWindow()
-    setStatus('idle')
-    changeViewMode('settings')
-    setAudioLevel(0)
-    resetWaveform()
-  }, [changeViewMode, clearHideTimer, clearLevelPolling, hideWindow, resetWaveform])
+  const sendDictation = useCallback((command: DictationCommand) => {
+    invoke('dictation_command', { command }).catch((commandError) => {
+      addLog(`Dictation command failed: ${commandError}`, 'error')
+    })
+  }, [addLog])
 
+  // A finished session stays on screen briefly, then Rust returns it to idle and we hide.
   const scheduleHide = useCallback((delayMs: number) => {
     clearHideTimer()
-    hideTimerRef.current = window.setTimeout(() => {
-      returnToIdleAndHide().catch((hideError) => {
-        console.error('Failed to hide window:', hideError)
-      })
-    }, delayMs)
-  }, [clearHideTimer, returnToIdleAndHide])
+    hideTimerRef.current = window.setTimeout(() => sendDictation('dismiss'), delayMs)
+  }, [clearHideTimer, sendDictation])
 
   const startAudioPolling = useCallback(() => {
     clearLevelPolling()
@@ -650,309 +628,94 @@ function App() {
     scheduleSettingSave('post-process-prompt', 'post-processing prompt', { post_process_prompt: nextPrompt })
   }
 
-  const startRecording = useCallback(async () => {
-    if (!canStartRecording(statusRef.current) || transitionInProgressRef.current) return
-
-    clearHideTimer()
-
-    const setupError = transcriptionProvider === 'local'
-      ? (localModelStatus?.installed ? null : 'Download the local model in Settings first')
-      : transcriptionProvider === 'openrouter'
-        ? (!openrouterApiKey.trim() ? 'Please enter your OpenRouter API key first' : !openrouterModel ? 'Choose an OpenRouter speech-to-text model in Settings first' : null)
-      : (apiKey ? null : 'Please enter your OpenAI API key first')
-    if (setupError) {
-      setError(setupError)
-      setStatus('error')
-      addLog(setupError, 'error')
-      setSettingsTab('settings')
+  const presentError = useCallback(async (message: string, stage: 'setup' | 'start' | 'finish') => {
+    setError(message)
+    const needsSettings = stage === 'setup' || shouldShowSettingsForError(message)
+    if (needsSettings) setSettingsTab('settings')
+    if (needsSettings || stage === 'start') {
       await showSettingsWindow()
-      invoke('play_sound', { sound: 'error' }).catch(() => {})
-      return
+    } else if (showRecordingOverlay) {
+      await showOverlayWindow()
+      scheduleHide(5000)
+    } else {
+      await sendNotification({ title: 'Scribe', body: message })
+      scheduleHide(5000)
     }
+  }, [scheduleHide, showOverlayWindow, showRecordingOverlay, showSettingsWindow])
 
-    transitionInProgressRef.current = true
+  // Renders each phase of the Rust dictation session: windows, waveform, history.
+  const handleDictationEvent = useCallback(async (event: DictationEvent) => {
+    const previous = previousPhaseRef.current
+    previousPhaseRef.current = event.phase
+    setStatus(event.phase)
 
-    setError('')
-    setTranscript('')
-    setAudioLevel(0)
-    resetWaveform()
-
-    let recordingStarted = false
-    // Show the overlay while the microphone opens instead of after.
-    const overlayShown = showRecordingOverlay ? showOverlayWindow() : Promise.resolve()
-
-    try {
-      await invoke('start_recording')
-      recordingStarted = true
-      setStatus('recording')
-      startAudioPolling()
-      liveTranscriptionStartedRef.current = false
-      localTranscriptionStartedRef.current = false
-      if (transcriptionProvider === 'local') {
-        try {
-          await invoke('start_local_transcription')
-          localTranscriptionStartedRef.current = true
-        } catch (localError) {
-          addLog(`Local transcription will run after stopping: ${localError}`, 'error')
-        }
-      } else if (transcriptionProvider === 'openai' && !realtimeTranscriptionEnabled) {
-        invoke('prewarm_openai_connection').catch(() => {})
-      }
-      if (transcriptionProvider === 'openai' && realtimeTranscriptionEnabled) {
-        try {
-          const bufferedMilliseconds = await invoke<number>('start_live_transcription', {
-            apiKey,
-            prompt,
-          })
-          liveTranscriptionStartedRef.current = true
-          addLog(
-            bufferedMilliseconds > 0
-              ? `Realtime transcription started with ${bufferedMilliseconds} ms of buffered audio`
-              : `Realtime transcription started with ${LIVE_TRANSCRIPTION_MODEL}`,
-          )
-        } catch (liveError) {
-          addLog(`Realtime unavailable; using standard transcription: ${liveError}`, 'error')
-        }
-      }
-      await invoke('register_escape_hotkey')
-      addLog('Recording started')
-      await overlayShown
-      if (!showRecordingOverlay) await hideWindow()
-    } catch (recordingError) {
-      clearLevelPolling()
-      await overlayShown.catch(() => {})
-      invoke('unregister_escape_hotkey').catch(() => {})
-      if (liveTranscriptionStartedRef.current) {
-        await invoke('cancel_live_transcription').catch(() => {})
-        liveTranscriptionStartedRef.current = false
-      }
-      if (localTranscriptionStartedRef.current) {
-        await invoke('cancel_local_transcription').catch(() => {})
-        localTranscriptionStartedRef.current = false
-      }
-      if (recordingStarted) await invoke('cancel_recording').catch(() => {})
-      const message = `Failed to start recording: ${recordingError}`
-      setError(message)
-      setStatus('error')
-      addLog(message, 'error')
-      if (shouldShowSettingsForError(message)) setSettingsTab('settings')
-      invoke('set_tray_status', { status: 'error' }).catch(() => {})
-      invoke('play_sound', { sound: 'error' }).catch(() => {})
-      await showSettingsWindow()
-    } finally {
-      transitionInProgressRef.current = false
-    }
-  }, [addLog, apiKey, openrouterApiKey, openrouterModel, clearHideTimer, clearLevelPolling, hideWindow, localModelStatus, prompt, realtimeTranscriptionEnabled, resetWaveform, showOverlayWindow, showRecordingOverlay, showSettingsWindow, setStatus, startAudioPolling, transcriptionProvider])
-
-  // Returns the raw transcript and the model that produced it, preferring work already done
-  // during recording and falling back to the saved WAV.
-  const transcribeRecording = useCallback(async (audioPath: string): Promise<{ transcript: string, model: string }> => {
-    if (transcriptionProvider === 'openrouter') {
-      const transcript = await invoke<string>('transcribe_openrouter', { audioPath, apiKey: openrouterApiKey, model: openrouterModel })
-      return { transcript, model: openrouterModel }
-    }
-    if (localTranscriptionStartedRef.current || transcriptionProvider === 'local') {
-      const startedDuringRecording = localTranscriptionStartedRef.current
-      localTranscriptionStartedRef.current = false
-      if (startedDuringRecording) {
-        try {
-          return { transcript: await invoke<string>('finish_local_transcription'), model: LOCAL_TRANSCRIPTION_MODEL }
-        } catch (localError) {
-          addLog(`Local transcription failed; retrying from saved audio: ${localError}`, 'error')
-        }
-      }
-      return { transcript: await invoke<string>('transcribe_local', { audioPath }), model: LOCAL_TRANSCRIPTION_MODEL }
-    }
-
-    if (liveTranscriptionStartedRef.current) {
-      liveTranscriptionStartedRef.current = false
-      try {
-        const transcript = await invoke<string>('finish_live_transcription')
-        addLog('Realtime transcript completed')
-        return { transcript, model: LIVE_TRANSCRIPTION_MODEL }
-      } catch (liveError) {
-        addLog(`Realtime transcription failed; retrying from saved audio: ${liveError}`, 'error')
-      }
-    }
-
-    const transcript = await invoke<string>('transcribe', { audioPath, apiKey, prompt: prompt || null })
-    return { transcript, model: FILE_TRANSCRIPTION_MODEL }
-  }, [addLog, apiKey, openrouterApiKey, openrouterModel, prompt, transcriptionProvider])
-
-  const stopRecording = useCallback(async () => {
-    if (!isRecordingStatus(statusRef.current) || transitionInProgressRef.current) return
-
-    transitionInProgressRef.current = true
-
-    clearHideTimer()
-    invoke('unregister_escape_hotkey').catch(() => {})
-    clearLevelPolling()
-    setAudioLevel(0)
-    setStatus('processing')
-
-    try {
-      // Stop the microphone first; the overlay resize must not delay the end of capture.
-      const [audioPath] = await Promise.all([
-        invoke<string>('stop_recording'),
-        showRecordingOverlay ? showOverlayWindow() : Promise.resolve(),
-      ])
-      invoke('set_tray_status', { status: 'processing' }).catch(() => {})
-      addLog(postProcessEnabled ? 'Finishing transcript with post-processing' : 'Finishing transcript')
-
-      const startedAt = performance.now()
-      const { transcript: rawTranscript, model: transcriptionModel } = await transcribeRecording(audioPath)
-      const result = await invoke<TranscriptionResult>('finalize_transcript', {
-        transcript: rawTranscript,
-        apiKey: openrouterApiKey,
-        postProcessEnabled,
-        postProcessPrompt: postProcessPrompt || null,
-      })
-      addLog(`Transcribed with ${transcriptionModel} in ${Math.round(performance.now() - startedAt)} ms after stopping`)
-
-      if (result.post_process_error) {
-        addLog(`Post-processing skipped: ${result.post_process_error}`, 'error')
-      }
-
-      setTranscript(result.transcript)
-      addTranscriptToHistory(result.transcript, transcriptionModel, result.post_process_applied)
-      pruneStoredRecordings(historyRetentionDays)
-      await writeText(result.transcript)
-      await invoke('set_tray_status', { status: 'success' })
-      addLog(result.post_process_applied ? 'Cleaned transcript copied to clipboard' : 'Transcript copied to clipboard', 'success')
-      invoke('play_sound', { sound: 'success' }).catch(() => {})
-
-      await sendNotification({
-        title: 'Scribe',
-        body: 'Copied to clipboard',
-      })
-
-      setStatus('success')
-      scheduleHide(SUCCESS_HIDE_DELAY_MS)
-    } catch (stopError) {
-      if (liveTranscriptionStartedRef.current) {
-        invoke('cancel_live_transcription').catch(() => {})
-        liveTranscriptionStartedRef.current = false
-      }
-      if (localTranscriptionStartedRef.current) {
-        invoke('cancel_local_transcription').catch(() => {})
-        localTranscriptionStartedRef.current = false
-      }
-      const message = `${stopError}`
-      setError(message)
-      setStatus('error')
-      addLog(message, 'error')
-      await invoke('set_tray_status', { status: 'error' })
-      invoke('play_sound', { sound: 'error' }).catch(() => {})
-
-      if (shouldShowSettingsForError(message)) {
-        setSettingsTab('settings')
-        await showSettingsWindow()
-      } else if (showRecordingOverlay) {
-        await showOverlayWindow()
-        scheduleHide(5000)
-      } else {
-        await sendNotification({
-          title: 'Scribe',
-          body: message,
-        })
-        scheduleHide(5000)
-      }
-    } finally {
-      transitionInProgressRef.current = false
-    }
-  }, [addLog, addTranscriptToHistory, openrouterApiKey, clearHideTimer, clearLevelPolling, historyRetentionDays, postProcessEnabled, postProcessPrompt, pruneStoredRecordings, scheduleHide, showOverlayWindow, showRecordingOverlay, setStatus, showSettingsWindow, transcribeRecording])
-
-  const cancelRecording = useCallback(async () => {
-    if (!isRecordingStatus(statusRef.current) || transitionInProgressRef.current) return
-
-    transitionInProgressRef.current = true
-
-    clearHideTimer()
-    invoke('unregister_escape_hotkey').catch(() => {})
-    clearLevelPolling()
-    setAudioLevel(0)
-    resetWaveform()
-
-    if (liveTranscriptionStartedRef.current) {
-      invoke('cancel_live_transcription').catch(() => {})
-      liveTranscriptionStartedRef.current = false
-    }
-    if (localTranscriptionStartedRef.current) {
-      invoke('cancel_local_transcription').catch(() => {})
-      localTranscriptionStartedRef.current = false
-    }
-
-    try {
-      await invoke('cancel_recording')
-      setError('')
-      addLog('Recording canceled')
-      await hideWindow()
-      setStatus('idle')
-      changeViewMode('settings')
-    } catch (cancelError) {
-      const message = `Failed to cancel recording: ${cancelError}`
-      setError(message)
-      setStatus('error')
-      addLog(message, 'error')
-    } finally {
-      transitionInProgressRef.current = false
-    }
-  }, [addLog, changeViewMode, clearHideTimer, clearLevelPolling, hideWindow, resetWaveform, setStatus])
-
-  const togglePause = useCallback(async () => {
-    if (!isRecordingStatus(statusRef.current) || transitionInProgressRef.current) return
-
-    transitionInProgressRef.current = true
-
-    try {
-      const paused = await invoke<boolean>('pause_recording')
-      setStatus(paused ? 'paused' : 'recording')
-      if (paused) {
+    switch (event.phase) {
+      case 'starting':
+        clearHideTimer()
+        setError('')
+        setTranscript('')
         setAudioLevel(0)
         resetWaveform()
-      }
-    } catch (pauseError) {
-      const message = `Failed to toggle pause: ${pauseError}`
-      setError(message)
-      addLog(message, 'error')
-    } finally {
-      transitionInProgressRef.current = false
+        // Show the overlay while the microphone opens instead of after.
+        if (showRecordingOverlay) await showOverlayWindow()
+        return
+      case 'recording':
+        if (previous !== 'starting') return
+        startAudioPolling()
+        if (!showRecordingOverlay) await hideWindow()
+        return
+      case 'paused':
+        setAudioLevel(0)
+        resetWaveform()
+        return
+      case 'processing':
+        clearHideTimer()
+        clearLevelPolling()
+        setAudioLevel(0)
+        if (showRecordingOverlay) await showOverlayWindow()
+        return
+      case 'success':
+        setTranscript(event.transcript)
+        addTranscriptToHistory(event.transcript, event.model, event.post_process_applied)
+        pruneStoredRecordings(historyRetentionDays)
+        await sendNotification({ title: 'Scribe', body: 'Copied to clipboard' })
+        scheduleHide(SUCCESS_HIDE_DELAY_MS)
+        return
+      case 'error':
+        clearLevelPolling()
+        await presentError(event.message, event.stage)
+        return
+      case 'idle':
+        clearHideTimer()
+        clearLevelPolling()
+        await hideWindow()
+        changeViewMode('settings')
+        setAudioLevel(0)
+        resetWaveform()
+        return
     }
-  }, [addLog, resetWaveform, setStatus])
+  }, [addTranscriptToHistory, changeViewMode, clearHideTimer, clearLevelPolling, hideWindow, historyRetentionDays, presentError, pruneStoredRecordings, resetWaveform, scheduleHide, showOverlayWindow, showRecordingOverlay, startAudioPolling])
 
-  const toggleRecording = useCallback(() => {
-    if (isRecordingStatus(statusRef.current)) {
-      stopRecording()
-    } else if (canStartRecording(statusRef.current)) {
-      startRecording()
-    }
-  }, [startRecording, stopRecording])
-
-  // Native events are subscribed once and call the latest handlers through a ref. Re-subscribing
-  // on every render left the old listener live until its async unlisten finished, so a fast
-  // hotkey press could reach a stale handler and fire a second start.
-  const recordingHandlersRef = useRef({ toggleRecording, cancelRecording, stopRecording })
-  recordingHandlersRef.current = { toggleRecording, cancelRecording, stopRecording }
+  // Subscribed once; the handler reads the latest settings through a ref, so an event can
+  // never reach a stale listener left over from an earlier render.
+  const dictationEventRef = useRef(handleDictationEvent)
+  dictationEventRef.current = handleDictationEvent
 
   useEffect(() => {
-    const unlisten = listen('toggle-recording', () => {
-      recordingHandlersRef.current.toggleRecording()
+    const unlistenPhase = listen<DictationEvent>('dictation', (event) => {
+      dictationEventRef.current(event.payload).catch((windowError) => {
+        console.error('Failed to show dictation state:', windowError)
+      })
+    })
+    const unlistenLog = listen<{ message: string; level: AppLogLevel }>('dictation-log', (event) => {
+      addLog(event.payload.message, event.payload.level)
     })
 
     return () => {
-      unlisten.then((dispose) => dispose())
+      unlistenPhase.then((dispose) => dispose())
+      unlistenLog.then((dispose) => dispose())
     }
-  }, [])
-
-  useEffect(() => {
-    const unlisten = listen('cancel-recording', () => {
-      recordingHandlersRef.current.cancelRecording()
-    })
-
-    return () => {
-      unlisten.then((dispose) => dispose())
-    }
-  }, [])
+  }, [addLog])
 
   useEffect(() => {
     const unlisten = listen('show-settings', () => {
@@ -965,16 +728,6 @@ function App() {
   }, [showSettingsWindow])
 
   useEffect(() => {
-    const unlisten = listen('recording-time-limit-reached', () => {
-      recordingHandlersRef.current.stopRecording()
-    })
-
-    return () => {
-      unlisten.then((dispose) => dispose())
-    }
-  }, [])
-
-  useEffect(() => {
     if (showRecordingOverlay || viewMode !== 'overlay' || status === 'error') return
 
     hideWindow().catch((windowError) => {
@@ -984,6 +737,7 @@ function App() {
 
   const statusLabels: Record<Status, string> = {
     idle: 'Ready',
+    starting: 'Starting...',
     recording: 'Recording...',
     paused: 'Paused',
     processing: 'Transcribing...',
@@ -993,6 +747,7 @@ function App() {
 
   const buttonLabels: Record<Status, string> = {
     idle: 'Start Recording',
+    starting: 'Starting...',
     recording: 'Stop Recording',
     paused: 'Stop Recording',
     processing: 'Processing...',
@@ -1020,7 +775,7 @@ function App() {
                 <button
                   type="button"
                   className="pill-button"
-                  onClick={togglePause}
+                  onClick={() => sendDictation('pause')}
                   disabled={overlayState === 'starting'}
                   title={status === 'paused' ? 'Resume' : 'Pause'}
                   aria-label={status === 'paused' ? 'Resume recording' : 'Pause recording'}
@@ -1030,7 +785,7 @@ function App() {
                 <button
                   type="button"
                   className="pill-button"
-                  onClick={cancelRecording}
+                  onClick={() => sendDictation('cancel')}
                   disabled={overlayState === 'starting'}
                   title="Cancel (Esc)"
                   aria-label="Cancel recording"
@@ -1040,7 +795,7 @@ function App() {
                 <button
                   type="button"
                   className="pill-button stop"
-                  onClick={stopRecording}
+                  onClick={() => sendDictation('stop')}
                   disabled={overlayState === 'starting'}
                   title="Stop (⌘⇧Space)"
                   aria-label="Stop recording"
@@ -1115,8 +870,8 @@ function App() {
                 <div className="button-row">
                   <button
                     className={`record-button ${status === 'recording' ? 'recording' : status === 'paused' ? 'paused' : 'idle'}`}
-                    onClick={toggleRecording}
-                    disabled={status === 'processing'}
+                    onClick={() => sendDictation('toggle')}
+                    disabled={status === 'processing' || status === 'starting'}
                   >
                     <span className="mic-icon" aria-hidden="true">{isRecordingStatus(status) ? '⏹' : '●'}</span>
                     {buttonLabels[status]}
@@ -1126,7 +881,7 @@ function App() {
                     <>
                       <button
                         className="control-button"
-                        onClick={togglePause}
+                        onClick={() => sendDictation('pause')}
                         title={status === 'paused' ? 'Resume' : 'Pause'}
                         aria-label={status === 'paused' ? 'Resume recording' : 'Pause recording'}
                       >
@@ -1134,7 +889,7 @@ function App() {
                       </button>
                       <button
                         className="control-button danger"
-                        onClick={cancelRecording}
+                        onClick={() => sendDictation('cancel')}
                         title="Cancel (Esc)"
                         aria-label="Cancel recording"
                       >

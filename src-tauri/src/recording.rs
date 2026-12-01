@@ -128,6 +128,7 @@ impl RecordingState {
     }
 
     /// Check if paused
+    #[cfg(test)]
     pub fn is_paused(&self) -> bool {
         self.is_paused.load(Ordering::SeqCst)
     }

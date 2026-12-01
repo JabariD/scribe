@@ -5,51 +5,22 @@ mod audio;
 mod capture;
 mod cloud;
 mod config;
+mod dictation;
+mod engine;
 mod local;
 mod realtime;
 mod recording;
 mod sounds;
 mod storage;
 
+use dictation::Dictation;
 use local::LocalEngine;
 use recording::RecordingState;
-use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 use tauri::{
     CustomMenuItem, GlobalShortcutManager, Manager, SystemTray, SystemTrayEvent, SystemTrayMenu,
     SystemTrayMenuItem,
 };
-
-#[derive(Default)]
-struct LiveTranscriptionState {
-    result: tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<Result<String, String>>>>,
-}
-
-// Update tray status indicator
-#[tauri::command]
-fn set_tray_status(app: tauri::AppHandle, status: String) {
-    let indicator = match status.as_str() {
-        "recording" => "🔴",
-        "processing" => "⏳",
-        "success" => "✅",
-        "error" => "❌",
-        _ => "", // idle - no indicator
-    };
-
-    app.tray_handle().set_title(indicator).ok();
-}
-
-fn play_sound_internal(app: &tauri::AppHandle, sound: &'static str) {
-    app.run_on_main_thread(move || sounds::play_on_main_thread(sound))
-        .ok();
-}
-
-#[tauri::command]
-fn play_sound(app: tauri::AppHandle, sound: String) {
-    app.run_on_main_thread(move || sounds::play_on_main_thread(&sound))
-        .ok();
-}
 
 #[tauri::command]
 fn get_local_model_status(
@@ -79,249 +50,10 @@ async fn download_local_model(
 }
 
 #[tauri::command]
-fn start_local_transcription(
-    state: tauri::State<'_, Arc<RecordingState>>,
-    engine: tauri::State<'_, LocalEngine>,
-) -> Result<(), String> {
-    if !state.is_active() {
-        return Err("Start recording before local transcription".into());
-    }
-    if !engine.status()?.installed {
-        return Err("The local model is not downloaded. Download it in Settings.".into());
-    }
-    engine.start_session(Arc::clone(state.inner()));
-    Ok(())
-}
-
-#[tauri::command]
-async fn finish_local_transcription(app: tauri::AppHandle) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || app.state::<LocalEngine>().finish_session())
-        .await
-        .map_err(|error| format!("Local transcription task failed: {error}"))?
-}
-
-#[tauri::command]
-fn cancel_local_transcription(engine: tauri::State<'_, LocalEngine>) {
-    engine.cancel_session();
-}
-
-#[tauri::command]
-async fn transcribe_local(app: tauri::AppHandle, audio_path: String) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        app.state::<LocalEngine>()
-            .transcribe_file(Path::new(&audio_path))
-    })
-    .await
-    .map_err(|error| format!("Local transcription task failed: {error}"))?
-}
-
-#[tauri::command]
-async fn start_live_transcription(
-    state: tauri::State<'_, Arc<RecordingState>>,
-    live_state: tauri::State<'_, LiveTranscriptionState>,
-    api_key: String,
-    prompt: String,
-) -> Result<u64, String> {
-    if !state.is_active() {
-        return Err("Start recording before realtime transcription".into());
-    }
-
-    let mut current_result = live_state.result.lock().await;
-    if current_result.is_some() {
-        return Err("Realtime transcription is already active".into());
-    }
-
-    let audio = state.start_live_audio();
-    let sample_rate = *state.sample_rate.lock();
-    let buffered_milliseconds = if sample_rate == 0 {
-        0
-    } else {
-        (audio.initial_samples.len() as u64).saturating_mul(1_000) / u64::from(sample_rate)
-    };
-    let (result_sender, result_receiver) = tokio::sync::oneshot::channel();
-    *current_result = Some(result_receiver);
-
-    tauri::async_runtime::spawn(async move {
-        let result = realtime::transcribe_audio_stream(
-            api_key,
-            prompt,
-            sample_rate,
-            audio.initial_samples,
-            audio.receiver,
-        )
-        .await;
-        let _ = result_sender.send(result);
-    });
-
-    Ok(buffered_milliseconds)
-}
-
-#[tauri::command]
-async fn finish_live_transcription(
-    state: tauri::State<'_, Arc<RecordingState>>,
-    live_state: tauri::State<'_, LiveTranscriptionState>,
-) -> Result<String, String> {
-    let result_receiver = live_state
-        .result
-        .lock()
-        .await
-        .take()
-        .ok_or_else(|| "Realtime transcription is not active".to_string())?;
-
-    let dropped_samples = state.live_audio_dropped_samples();
-    if dropped_samples > 0 {
-        return Err(format!(
-            "Realtime audio stream dropped {dropped_samples} samples; using saved recording"
-        ));
-    }
-
-    tokio::time::timeout(Duration::from_secs(10), result_receiver)
-        .await
-        .map_err(|_| "Timed out while finishing realtime transcription".to_string())?
-        .map_err(|_| "Realtime transcription ended unexpectedly".to_string())?
-}
-
-#[tauri::command]
-async fn cancel_live_transcription(
-    state: tauri::State<'_, Arc<RecordingState>>,
-    live_state: tauri::State<'_, LiveTranscriptionState>,
-) -> Result<(), String> {
-    state.stop_live_audio();
-    live_state.result.lock().await.take();
-    Ok(())
-}
-
-#[tauri::command]
-fn register_escape_hotkey(app: tauri::AppHandle) -> Result<(), String> {
-    let handle = app.clone();
-    app.global_shortcut_manager()
-        .register("Escape", move || {
-            if let Some(window) = handle.get_window("main") {
-                window.emit("cancel-recording", ()).ok();
-            }
-        })
-        .map_err(|e| format!("Failed to register escape: {e}"))
-}
-
-#[tauri::command]
-fn unregister_escape_hotkey(app: tauri::AppHandle) -> Result<(), String> {
-    app.global_shortcut_manager()
-        .unregister("Escape")
-        .map_err(|e| format!("Failed to unregister escape: {e}"))
-}
-
-// Runs off the main thread so the window keeps animating while the microphone opens/closes.
-#[tauri::command(async)]
-fn start_recording(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, Arc<RecordingState>>,
-) -> Result<(), String> {
-    let Some(session) = state.start() else {
-        return Err("Already recording".into());
-    };
-
-    let handle = app.clone();
-    let opened = capture::open_microphone(state.inner(), session, move || {
-        if let Some(window) = handle.get_window("main") {
-            window.emit("recording-time-limit-reached", ()).ok();
-        }
-    });
-
-    match opened {
-        Ok(()) => {
-            app.tray_handle().set_title("🔴").ok();
-            play_sound_internal(&app, "start");
-            Ok(())
-        }
-        Err(error) => {
-            app.tray_handle().set_title("❌").ok();
-            Err(error)
-        }
-    }
-}
-
-#[tauri::command]
 fn get_audio_level(state: tauri::State<'_, Arc<RecordingState>>) -> f32 {
     state.get_audio_level()
 }
 
-// Runs off the main thread so the window keeps animating while the microphone opens/closes.
-#[tauri::command(async)]
-fn stop_recording(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, Arc<RecordingState>>,
-) -> Result<String, String> {
-    let samples = state.stop();
-
-    // Remove red dot from menu bar
-    app.tray_handle().set_title("").ok();
-
-    // Play stop sound
-    play_sound_internal(&app, "stop");
-
-    let sample_rate = *state.sample_rate.lock();
-
-    if samples.is_empty() {
-        return Err("No audio recorded".into());
-    }
-
-    // Check if audio is silent (likely microphone permission issue)
-    if !state.has_audio_content() {
-        return Err("No audio detected. Please check microphone permissions in System Settings → Privacy & Security → Microphone".into());
-    }
-
-    let filepath = storage::save_recording(&samples, sample_rate)?;
-    Ok(filepath.to_string_lossy().to_string())
-}
-
-#[tauri::command]
-fn cancel_recording(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, Arc<RecordingState>>,
-) -> Result<(), String> {
-    if !state.is_active() {
-        return Err("Not recording".into());
-    }
-
-    state.cancel();
-
-    // Remove indicator from menu bar
-    app.tray_handle().set_title("").ok();
-
-    // Play cancel sound (subtle)
-    play_sound_internal(&app, "cancel");
-
-    Ok(())
-}
-
-#[tauri::command]
-fn pause_recording(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, Arc<RecordingState>>,
-) -> Result<bool, String> {
-    if !state.is_active() {
-        return Err("Not recording".into());
-    }
-
-    let now_paused = state.toggle_pause();
-    play_sound_internal(&app, "pause");
-
-    // Update tray indicator
-    if now_paused {
-        app.tray_handle().set_title("⏸️").ok();
-    } else {
-        app.tray_handle().set_title("🔴").ok();
-    }
-
-    Ok(now_paused)
-}
-
-#[tauri::command]
-fn is_paused(state: tauri::State<'_, Arc<RecordingState>>) -> bool {
-    state.is_paused()
-}
-
-/// The settings panel fills the window, so it needs the native macOS shadow; the overlay
 /// pill floats inside a larger transparent window and draws its own CSS shadow, where the
 /// native one would add a second, rectangular shadow.
 #[tauri::command]
@@ -406,18 +138,15 @@ fn main() {
 
     tauri::Builder::default()
         .manage(recording_state)
-        .manage(LiveTranscriptionState::default())
+        .manage(Dictation::default())
         .manage(local_engine)
         .system_tray(system_tray)
         .setup(|app| {
-            // Register global shortcut from Rust (more reliable than JS)
+            // The hotkey drives the session directly in Rust; the window stays hidden.
             let handle = app.handle();
             app.global_shortcut_manager()
-                .register("CommandOrControl+Shift+Space", move || {
-                    if let Some(window) = handle.get_window("main") {
-                        // Just emit event - don't show window (user wants it hidden)
-                        window.emit("toggle-recording", ()).ok();
-                    }
+                .register(dictation::TOGGLE_SHORTCUT, move || {
+                    dictation::handle(&handle, dictation::Command::Toggle)
                 })
                 .expect("Failed to register global shortcut");
 
@@ -454,31 +183,12 @@ fn main() {
             config::get_settings,
             config::update_settings,
             cloud::get_openrouter_models,
-            cloud::transcribe_openrouter,
-            position_recording_overlay,
+            dictation::dictation_command,
+            get_audio_level,
             get_local_model_status,
             download_local_model,
-            cloud::prewarm_openai_connection,
-            start_local_transcription,
-            finish_local_transcription,
-            cancel_local_transcription,
-            transcribe_local,
-            start_live_transcription,
-            finish_live_transcription,
-            cancel_live_transcription,
-            cloud::finalize_transcript,
-            register_escape_hotkey,
-            unregister_escape_hotkey,
-            start_recording,
-            stop_recording,
-            cancel_recording,
-            pause_recording,
-            is_paused,
-            get_audio_level,
             storage::prune_recordings,
-            cloud::transcribe,
-            play_sound,
-            set_tray_status,
+            position_recording_overlay,
             set_window_shadow
         ])
         .run(tauri::generate_context!())
