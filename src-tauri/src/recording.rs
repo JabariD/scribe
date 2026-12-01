@@ -11,6 +11,9 @@ pub struct LiveAudioStream {
 pub struct RecordingState {
     pub is_recording: AtomicBool,
     pub is_paused: AtomicBool,
+    /// Bumped on every start so a capture thread or stream left over from an earlier
+    /// session can tell it is stale and stop, even if a new session started right away.
+    session: AtomicU64,
     pub audio_level: Mutex<f32>,
     pub samples: Mutex<Vec<f32>>,
     pub sample_rate: Mutex<u32>,
@@ -23,6 +26,7 @@ impl Default for RecordingState {
         Self {
             is_recording: AtomicBool::new(false),
             is_paused: AtomicBool::new(false),
+            session: AtomicU64::new(0),
             audio_level: Mutex::new(0.0),
             samples: Mutex::new(Vec::new()),
             sample_rate: Mutex::new(44100),
@@ -33,13 +37,23 @@ impl Default for RecordingState {
 }
 
 impl RecordingState {
-    /// Start recording - clears previous samples and resets pause state
-    pub fn start(&self) {
+    /// Start recording - clears previous samples and resets pause state.
+    /// Returns the new session id, or None if a recording is already active. The check and
+    /// the claim are one atomic step, so two overlapping starts cannot both succeed.
+    pub fn start(&self) -> Option<u64> {
+        if self
+            .is_recording
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return None;
+        }
+        let session = self.session.fetch_add(1, Ordering::SeqCst) + 1;
         self.samples.lock().clear();
         self.live_audio_sender.lock().take();
         self.live_audio_dropped_samples.store(0, Ordering::SeqCst);
-        self.is_recording.store(true, Ordering::SeqCst);
         self.is_paused.store(false, Ordering::SeqCst);
+        Some(session)
     }
 
     /// Stop recording - returns samples if any were captured
@@ -58,6 +72,14 @@ impl RecordingState {
         *self.audio_level.lock() = 0.0;
         self.samples.lock().clear();
         self.live_audio_sender.lock().take();
+    }
+
+    /// Cancel only if `session` is still the active recording, so a late failure from an
+    /// earlier session's capture thread cannot discard a newer recording.
+    pub fn cancel_session(&self, session: u64) {
+        if self.is_session_active(session) {
+            self.cancel();
+        }
     }
 
     /// Send captured audio to a bounded realtime consumer without blocking the microphone callback.
@@ -98,6 +120,11 @@ impl RecordingState {
     /// Check if currently recording (not stopped)
     pub fn is_active(&self) -> bool {
         self.is_recording.load(Ordering::SeqCst)
+    }
+
+    /// Check if the given session is still the active recording
+    pub fn is_session_active(&self, session: u64) -> bool {
+        self.is_active() && self.session.load(Ordering::SeqCst) == session
     }
 
     /// Check if paused
@@ -169,6 +196,26 @@ mod tests {
         assert!(state.is_active());
         assert!(!state.is_paused());
         assert!(state.should_capture());
+    }
+
+    #[test]
+    fn test_start_while_active_is_rejected() {
+        let state = RecordingState::default();
+        let first = state.start();
+        assert!(first.is_some());
+        assert!(state.start().is_none());
+        assert!(state.is_session_active(first.unwrap()));
+    }
+
+    #[test]
+    fn test_restart_invalidates_previous_session() {
+        let state = RecordingState::default();
+        let first = state.start().unwrap();
+        state.stop();
+        let second = state.start().unwrap();
+
+        assert!(!state.is_session_active(first));
+        assert!(state.is_session_active(second));
     }
 
     #[test]

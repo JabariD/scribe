@@ -208,6 +208,10 @@ function isRecordingStatus(status: Status) {
   return status === 'recording' || status === 'paused'
 }
 
+function canStartRecording(status: Status) {
+  return status === 'idle' || status === 'success' || status === 'error'
+}
+
 function shouldShowSettingsForError(message: string) {
   const normalized = message.toLowerCase()
   return (
@@ -219,7 +223,14 @@ function shouldShowSettingsForError(message: string) {
 }
 
 function App() {
-  const [status, setStatus] = useState<Status>('idle')
+  const [status, setStatusState] = useState<Status>('idle')
+  // Mirrors `status` synchronously. Recording transitions read this instead of the render's
+  // `status`, which can be stale when a hotkey fires before React re-renders.
+  const statusRef = useRef<Status>('idle')
+  const setStatus = useCallback((next: Status) => {
+    statusRef.current = next
+    setStatusState(next)
+  }, [])
   const [viewMode, setViewMode] = useState<ViewMode>('settings')
   const [transcript, setTranscript] = useState<string>('')
   const [error, setError] = useState<string>('')
@@ -649,7 +660,7 @@ function App() {
   }
 
   const startRecording = useCallback(async () => {
-    if (status === 'recording' || transitionInProgressRef.current) return
+    if (!canStartRecording(statusRef.current) || transitionInProgressRef.current) return
 
     clearHideTimer()
 
@@ -740,7 +751,7 @@ function App() {
     } finally {
       transitionInProgressRef.current = false
     }
-  }, [addLog, apiKey, openrouterApiKey, openrouterModel, clearHideTimer, clearLevelPolling, hideWindow, localModelStatus, prompt, realtimeTranscriptionEnabled, resetWaveform, showOverlayWindow, showRecordingOverlay, showSettingsWindow, startAudioPolling, status, transcriptionProvider])
+  }, [addLog, apiKey, openrouterApiKey, openrouterModel, clearHideTimer, clearLevelPolling, hideWindow, localModelStatus, prompt, realtimeTranscriptionEnabled, resetWaveform, showOverlayWindow, showRecordingOverlay, showSettingsWindow, setStatus, startAudioPolling, transcriptionProvider])
 
   // Returns the raw transcript and the model that produced it, preferring work already done
   // during recording and falling back to the saved WAV.
@@ -778,7 +789,7 @@ function App() {
   }, [addLog, apiKey, openrouterApiKey, openrouterModel, prompt, transcriptionProvider])
 
   const stopRecording = useCallback(async () => {
-    if (!isRecordingStatus(status) || transitionInProgressRef.current) return
+    if (!isRecordingStatus(statusRef.current) || transitionInProgressRef.current) return
 
     transitionInProgressRef.current = true
 
@@ -858,10 +869,10 @@ function App() {
     } finally {
       transitionInProgressRef.current = false
     }
-  }, [addLog, addTranscriptToHistory, openrouterApiKey, clearHideTimer, clearLevelPolling, historyRetentionDays, postProcessEnabled, postProcessPrompt, pruneStoredRecordings, scheduleHide, showOverlayWindow, showRecordingOverlay, showSettingsWindow, status, transcribeRecording])
+  }, [addLog, addTranscriptToHistory, openrouterApiKey, clearHideTimer, clearLevelPolling, historyRetentionDays, postProcessEnabled, postProcessPrompt, pruneStoredRecordings, scheduleHide, showOverlayWindow, showRecordingOverlay, setStatus, showSettingsWindow, transcribeRecording])
 
   const cancelRecording = useCallback(async () => {
-    if (!isRecordingStatus(status) || transitionInProgressRef.current) return
+    if (!isRecordingStatus(statusRef.current) || transitionInProgressRef.current) return
 
     transitionInProgressRef.current = true
 
@@ -895,10 +906,10 @@ function App() {
     } finally {
       transitionInProgressRef.current = false
     }
-  }, [addLog, changeViewMode, clearHideTimer, clearLevelPolling, hideWindow, resetWaveform, status])
+  }, [addLog, changeViewMode, clearHideTimer, clearLevelPolling, hideWindow, resetWaveform, setStatus])
 
   const togglePause = useCallback(async () => {
-    if (!isRecordingStatus(status) || transitionInProgressRef.current) return
+    if (!isRecordingStatus(statusRef.current) || transitionInProgressRef.current) return
 
     transitionInProgressRef.current = true
 
@@ -916,35 +927,41 @@ function App() {
     } finally {
       transitionInProgressRef.current = false
     }
-  }, [addLog, resetWaveform, status])
+  }, [addLog, resetWaveform, setStatus])
 
   const toggleRecording = useCallback(() => {
-    if (isRecordingStatus(status)) {
+    if (isRecordingStatus(statusRef.current)) {
       stopRecording()
-    } else if (status === 'idle' || status === 'success' || status === 'error') {
+    } else if (canStartRecording(statusRef.current)) {
       startRecording()
     }
-  }, [startRecording, status, stopRecording])
+  }, [startRecording, stopRecording])
+
+  // Native events are subscribed once and call the latest handlers through a ref. Re-subscribing
+  // on every render left the old listener live until its async unlisten finished, so a fast
+  // hotkey press could reach a stale handler and fire a second start.
+  const recordingHandlersRef = useRef({ toggleRecording, cancelRecording, stopRecording })
+  recordingHandlersRef.current = { toggleRecording, cancelRecording, stopRecording }
 
   useEffect(() => {
     const unlisten = listen('toggle-recording', () => {
-      toggleRecording()
+      recordingHandlersRef.current.toggleRecording()
     })
 
     return () => {
       unlisten.then((dispose) => dispose())
     }
-  }, [toggleRecording])
+  }, [])
 
   useEffect(() => {
     const unlisten = listen('cancel-recording', () => {
-      cancelRecording()
+      recordingHandlersRef.current.cancelRecording()
     })
 
     return () => {
       unlisten.then((dispose) => dispose())
     }
-  }, [cancelRecording])
+  }, [])
 
   useEffect(() => {
     const unlisten = listen('show-settings', () => {
@@ -958,13 +975,13 @@ function App() {
 
   useEffect(() => {
     const unlisten = listen('recording-time-limit-reached', () => {
-      stopRecording()
+      recordingHandlersRef.current.stopRecording()
     })
 
     return () => {
       unlisten.then((dispose) => dispose())
     }
-  }, [stopRecording])
+  }, [])
 
   useEffect(() => {
     if (showRecordingOverlay || viewMode !== 'overlay' || status === 'error') return

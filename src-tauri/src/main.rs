@@ -268,7 +268,11 @@ fn set_keychain_key(account: &str, api_key: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-fn push_f32_samples(state: &RecordingState, data: &[f32], channels: usize) {
+fn push_f32_samples(state: &RecordingState, session: u64, data: &[f32], channels: usize) {
+    // A stream from an earlier session can still deliver a callback after a fast restart.
+    if !state.is_session_active(session) {
+        return;
+    }
     if channels <= 1 {
         state.push_samples(data);
         return;
@@ -281,17 +285,17 @@ fn push_f32_samples(state: &RecordingState, data: &[f32], channels: usize) {
     state.push_samples(&mono);
 }
 
-fn push_i16_samples(state: &RecordingState, data: &[i16], channels: usize) {
+fn push_i16_samples(state: &RecordingState, session: u64, data: &[i16], channels: usize) {
     let samples: Vec<f32> = data.iter().map(|&s| s as f32 / i16::MAX as f32).collect();
-    push_f32_samples(state, &samples, channels);
+    push_f32_samples(state, session, &samples, channels);
 }
 
-fn push_u16_samples(state: &RecordingState, data: &[u16], channels: usize) {
+fn push_u16_samples(state: &RecordingState, session: u64, data: &[u16], channels: usize) {
     let samples: Vec<f32> = data
         .iter()
         .map(|&s| (s as f32 / u16::MAX as f32) * 2.0 - 1.0)
         .collect();
-    push_f32_samples(state, &samples, channels);
+    push_f32_samples(state, session, &samples, channels);
 }
 
 // Update tray status indicator
@@ -687,11 +691,9 @@ fn start_recording(
     app: tauri::AppHandle,
     state: tauri::State<'_, Arc<RecordingState>>,
 ) -> Result<(), String> {
-    if state.is_active() {
+    let Some(session) = state.start() else {
         return Err("Already recording".into());
-    }
-
-    state.start();
+    };
 
     let state_clone = Arc::clone(state.inner());
     let handle = app.clone();
@@ -700,7 +702,7 @@ fn start_recording(
     std::thread::spawn(move || {
         let host = cpal::default_host();
         let Some(device) = host.default_input_device() else {
-            state_clone.cancel();
+            state_clone.cancel_session(session);
             let _ = ready_tx.send(Err("No input device available".to_string()));
             return;
         };
@@ -708,7 +710,7 @@ fn start_recording(
         let config = match device.default_input_config() {
             Ok(config) => config,
             Err(error) => {
-                state_clone.cancel();
+                state_clone.cancel_session(session);
                 let _ = ready_tx.send(Err(format!("Failed to get default input config: {error}")));
                 return;
             }
@@ -724,7 +726,7 @@ fn start_recording(
                 device.build_input_stream(
                     &stream_config,
                     move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                        push_f32_samples(&state_for_callback, data, channels);
+                        push_f32_samples(&state_for_callback, session, data, channels);
                     },
                     |err| eprintln!("Stream error: {err}"),
                     None,
@@ -735,7 +737,7 @@ fn start_recording(
                 device.build_input_stream(
                     &stream_config,
                     move |data: &[i16], _: &cpal::InputCallbackInfo| {
-                        push_i16_samples(&state_for_callback, data, channels);
+                        push_i16_samples(&state_for_callback, session, data, channels);
                     },
                     |err| eprintln!("Stream error: {err}"),
                     None,
@@ -746,14 +748,14 @@ fn start_recording(
                 device.build_input_stream(
                     &stream_config,
                     move |data: &[u16], _: &cpal::InputCallbackInfo| {
-                        push_u16_samples(&state_for_callback, data, channels);
+                        push_u16_samples(&state_for_callback, session, data, channels);
                     },
                     |err| eprintln!("Stream error: {err}"),
                     None,
                 )
             }
             sample_format => {
-                state_clone.cancel();
+                state_clone.cancel_session(session);
                 let _ = ready_tx.send(Err(format!(
                     "Unsupported input sample format: {sample_format:?}"
                 )));
@@ -764,14 +766,14 @@ fn start_recording(
         let stream = match stream_result {
             Ok(stream) => stream,
             Err(error) => {
-                state_clone.cancel();
+                state_clone.cancel_session(session);
                 let _ = ready_tx.send(Err(format!("Failed to build input stream: {error}")));
                 return;
             }
         };
 
         if let Err(error) = stream.play() {
-            state_clone.cancel();
+            state_clone.cancel_session(session);
             let _ = ready_tx.send(Err(format!("Failed to start recording: {error}")));
             return;
         }
@@ -779,7 +781,7 @@ fn start_recording(
         let _ = ready_tx.send(Ok(()));
         let started_at = Instant::now();
 
-        while state_clone.is_active() {
+        while state_clone.is_session_active(session) {
             if started_at.elapsed() >= MAX_RECORDING_DURATION {
                 state_clone.stop();
                 if let Some(window) = handle.get_window("main") {
@@ -805,7 +807,7 @@ fn start_recording(
             Err(error)
         }
         Err(_) => {
-            state.cancel();
+            state.cancel_session(session);
             app.tray_handle().set_title("❌").ok();
             Err("Timed out while starting microphone input".into())
         }
